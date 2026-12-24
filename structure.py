@@ -268,9 +268,10 @@ def _tidy(mol):
 def _load_mol_file(path: str):
     # 不走 MolFromMolFile：RDKit 在 Windows 上遇到中文路径会直接抛 OSError
     block = open(path, "rb").read().decode("latin-1")
-    mol = Chem.MolFromMolBlock(block, sanitize=True, removeHs=False)
+    from chem import parse_molblock
+    mol = parse_molblock(block, sanitize=True, removeHs=False)
     if mol is None:
-        mol = Chem.MolFromMolBlock(block, sanitize=False, removeHs=False)
+        mol = parse_molblock(block, sanitize=False, removeHs=False)
     if mol is None:
         raise FileError("MOL 文件解析失败（不是标准 MDL 格式？）。")
     return mol
@@ -358,7 +359,8 @@ def _mol_from_text(txt: str):
     # 注意不能 strip()：MOL 块第一行是（可能为空的）标题行，去掉就会错位
     t = txt.replace("\r\n", "\n").rstrip()
     if "V2000" in t or "V3000" in t:
-        return Chem.MolFromMolBlock(t, removeHs=False, sanitize=True)
+        from chem import parse_molblock
+        return parse_molblock(t, removeHs=False, sanitize=True)
     if "$$$$" in t:
         supp = Chem.ForwardSDMolSupplier(io.BytesIO(t.encode("utf-8")), removeHs=False)
         best = None

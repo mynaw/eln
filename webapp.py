@@ -1420,7 +1420,7 @@ class Handler(BaseHTTPRequestHandler):
                 sk.from_rxn(r)
             elif mol_t:
                 from rdkit import Chem
-                m = Chem.MolFromMolBlock(mol_t, removeHs=False, sanitize=True)
+                m = chem.parse_molblock(mol_t, removeHs=False, sanitize=True)
                 if m is None:
                     raise ValueError("MOL 解析不了")
                 sk.from_mol(m, 220, 240)

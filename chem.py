@@ -24,6 +24,60 @@ ABBREV = {
 }
 
 
+def _normalize_v3000(text: str) -> str:
+    """规范化 Indigo/Ketcher 导出的 V3000 molblock。
+
+    * Indigo 只写 2 行头，且 counts 行的 ``V3000`` 比标准位置早 1 列，
+      RDKit 会报 ``Cannot convert 'M  '`` / ``CTAB version string invalid``；
+      补成标准 3 行头 + 第 4 行 counts（``V3000`` 从第 34 字符起）。
+    * 删除 ``MDLV30/STERAC*`` / ``STEABS`` / ``STEREL`` 立体集合块：
+      RDKit 解析后会在绘制时把每个手性碳误标成 ``and1`` / ``abs`` / ``or1``
+      伪文字；楔形键与 ``CFG=`` 已完整保留 R/S 信息。非立体集合（如 SGROUP）保留。
+    """
+    lines = text.splitlines()
+    count_idx = next(
+        (i for i, l in enumerate(lines[:6]) if "V3000" in l and not l.lstrip().startswith("M  V30")),
+        None,
+    )
+    if count_idx is not None and (
+        count_idx != 3 or lines[count_idx].find("V3000") != 33
+    ):
+        std = "  0  0  0  0  0  0  0  0  0  0999 V3000"
+        lines = [lines[0], "     RDKit          2D", "", std] + lines[count_idx + 1:]
+
+    out, buf, skip = [], [], False
+    for line in lines:
+        if not skip and "M  V30 BEGIN COLLECTION" in line:
+            skip, buf = True, [line]
+            continue
+        if skip:
+            buf.append(line)
+            if "M  V30 END COLLECTION" in line:
+                if not any(
+                    tag in b
+                    for b in buf
+                    for tag in ("MDLV30/STERAC", "MDLV30/STEABS", "MDLV30/STEREL")
+                ):
+                    out.extend(buf)
+                skip, buf = False, []
+            continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def parse_molblock(text: str, sanitize: bool = True, removeHs: bool = False):
+    """解析 molfile/molblock（统一走 V3000 规范化），返回 RDKit Mol 或 None。
+
+    所有从数据库/外部读取 molfile 的入口都应调用本函数，
+    不要直接调用 ``Chem.MolFromMolBlock``，以免漏掉 Indigo V3000 兼容处理。
+    """
+    if not text:
+        return None
+    if "V3000" in text:
+        text = _normalize_v3000(text)
+    return Chem.MolFromMolBlock(text, sanitize=sanitize, removeHs=removeHs)
+
+
 def load(text: str):
     """SMILES / molfile / 简写，随便给一个，返回 RDKit Mol 或 None。"""
     if not text:
@@ -33,7 +87,7 @@ def load(text: str):
         text = ABBREV[text]
 
     if "\n" in text and ("V2000" in text or "V3000" in text):
-        mol = Chem.MolFromMolBlock(text, sanitize=True, removeHs=False)
+        mol = parse_molblock(text, sanitize=True, removeHs=False)
         if mol is not None:
             return mol
 
@@ -89,7 +143,7 @@ def mol_from_record(record) -> Chem.Mol | None:
         return None
     block = record["molfile"] if "molfile" in record.keys() else None
     if block:
-        mol = Chem.MolFromMolBlock(block, sanitize=True, removeHs=False)
+        mol = parse_molblock(block, sanitize=True, removeHs=False)
         if mol is not None:
             return mol
     smi = record["smiles"] if "smiles" in record.keys() else None
@@ -202,7 +256,7 @@ def substructure_hits(query: str, records) -> list[int]:
         block = rec["molfile"] if "molfile" in rec.keys() else None
         if not block:
             continue
-        mol = Chem.MolFromMolBlock(block, sanitize=True, removeHs=False)
+        mol = parse_molblock(block, sanitize=True, removeHs=False)
         if mol is None:
             continue
         try:
@@ -227,7 +281,7 @@ def similarity_hits(query: str, records, threshold: float = 0.35) -> list[tuple[
         block = rec["molfile"] if "molfile" in rec.keys() else None
         if not block:
             continue
-        mol = Chem.MolFromMolBlock(block, sanitize=True, removeHs=False)
+        mol = parse_molblock(block, sanitize=True, removeHs=False)
         if mol is None:
             continue
         fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
@@ -281,7 +335,7 @@ def write_sdf(path: str, rows) -> int:
         block = r["molfile"] if "molfile" in r.keys() else None
         if not block:
             continue
-        mol = Chem.MolFromMolBlock(block, sanitize=True, removeHs=False)
+        mol = parse_molblock(block, sanitize=True, removeHs=False)
         if mol is None:
             continue
         mol.SetProp("_Name", r["name"] or "")

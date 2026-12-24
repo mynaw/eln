@@ -2695,7 +2695,8 @@ class DrawWindow:
                 self.sketch.from_rxn(r)
                 self.mode_var.set("反应式")
             elif mol:
-                m = Chem.MolFromMolBlock(mol, removeHs=False, sanitize=True)
+                from chem import parse_molblock
+                m = parse_molblock(mol, removeHs=False, sanitize=True)
                 if m is None:
                     raise ValueError("MOL 解析不了")
                 self._push_undo()
