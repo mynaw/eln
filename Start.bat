@@ -1,20 +1,33 @@
 @echo off
+rem ELN 2.0 launcher: build missing assets, then open the desktop window
+setlocal
 cd /d "%~dp0"
-title ELN - Electronic Lab Notebook
-rem 用 PATH 里的 Python；pythonw 优先（不弹控制台）
-rem 想指定解释器：set ELN_PYTHON / ELN_PYTHONW
-if defined ELN_PYTHONW (set "PYW=%ELN_PYTHONW%") else (set "PYW=pythonw")
-if defined ELN_PYTHON  (set "PY=%ELN_PYTHON%")   else (set "PY=python")
-where python >nul 2>&1 || goto nopython
-start "" "%PYW%" "%~dp0gui.py" %*
-exit /b 0
-start "" "%PYW%" "%~dp0gui.py" %*
+
+if not exist "frontend\dist\index.html" (
+  echo [1/2] Building frontend...
+  pushd frontend
+  call npm install --no-audit --no-fund || goto fail
+  call npm run build || goto fail
+  popd
+)
+
+if not exist "ketcher\dist\index.html" (
+  echo [1/2] Building Ketcher...
+  pushd ketcher
+  if not exist node_modules call npm install --no-audit --no-fund || goto fail
+  call npm run build || goto fail
+  popd
+)
+
+echo [2/2] Starting ELN 2.0
+set "PYW=<PYTHON>\pythonw.exe"
+if not exist "%PYW%" for %%I in (pythonw.exe) do set "PYW=%%~$PATH:I"
+if not exist "%PYW%" set "PYW=python.exe"
+start "" "%PYW%" "%~dp0backend\shell.py" %*
 exit /b 0
 
-:nopython
+:fail
 echo.
-echo   Python not found. Install Python 3.10+ (Add to PATH), then:
-echo       pip install rdkit pillow
-echo.
+echo Build failed. Check that Node and Python are in PATH.
 pause
 exit /b 1

@@ -1,0 +1,18 @@
+# ELN2 后端运行依赖（2026-12-18 按审查补全 + 锁定本机版本）
+fastapi==0.165.0
+python-multipart==0.0.20
+uvicorn[standard]==0.54.0
+pywebview==6.2.1
+rdkit==2026.9.3
+reportlab==5.1.0
+python-docx==1.2.0
+pillow==12.3.0
+cryptography==46.0.5
+pypdf==6.20.0
+lxml==6.1.3
+fpdf2==2.9.0
+pywin32==311
+numpy==2.4.4
+pandas==3.0.6
+openpyxl==3.1.5
+# 可选：pypinyin（药剂中文拼音排序；未安装时自动降级 Windows 系统拼音排序，不影响运行）

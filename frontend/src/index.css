@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+
+  --color-ink: #171a1f;
+  --color-muted: #69707d;
+  --color-faint: #9aa3af;
+  --color-line: #e6e8ec;
+  --color-surface: #ffffff;
+  --color-canvas: #f5f6f8;
+  --color-accent: #0f766e;
+  --color-accent-soft: #eefaf7;
+  --color-accent-line: #b9e3da;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d7dbe2;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #bcc2cc;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+.structure-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.structure-img svg {
+  width: 100%;
+  height: 100%;
+}
