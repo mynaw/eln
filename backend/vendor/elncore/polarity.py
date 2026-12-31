@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 from rdkit import Chem, RDLogger
 from rdkit.Chem import Descriptors, Lipinski, rdMolDescriptors
 
@@ -44,43 +46,76 @@ GROUPS = (
 IONIZABLE = {"羧酸", "羧酸根", "磺酸/磺酰", "胺/氨基"}
 
 
+@lru_cache(maxsize=256)
+def _descriptors_cached(text: str) -> tuple[tuple[str, object], ...]:
+    """同一 SMILES 只解析/计算一次（返回不可变 items，避免缓存被调用方改动）。"""
+    try:
+        mol = Chem.MolFromSmiles(text)
+        if mol is None:
+            return (("error", f"SMILES 解析不了：{text[:40]}"),)
+        return (
+            ("smiles", Chem.MolToSmiles(mol)),
+            ("formula", rdMolDescriptors.CalcMolFormula(mol)),
+            ("mw", round(Descriptors.MolWt(mol), 2)),
+            ("logp", round(Descriptors.MolLogP(mol), 2)),
+            ("tpsa", round(rdMolDescriptors.CalcTPSA(mol), 2)),
+            ("hbd", int(Lipinski.NumHDonors(mol))),
+            ("hba", int(Lipinski.NumHAcceptors(mol))),
+        )
+    except Exception as e:
+        return (("error", f"描述符计算失败：{e}"),)
+
+
 def descriptors(smiles: str) -> dict:
-    """单个结构的极性描述符。失败返回 {'error': ...}。"""
+    """单个结构的极性描述符。失败返回 {'error': ...}。
+
+    相同输入走 LRU 缓存（256 条），返回新 dict 副本，调用方可安全修改。
+    """
     text = (smiles or "").strip()
     if not text:
         return {"error": "SMILES 为空"}
-    mol = Chem.MolFromSmiles(text)
-    if mol is None:
-        return {"error": f"SMILES 解析不了：{text[:40]}"}
-    try:
-        return {
-            "smiles": Chem.MolToSmiles(mol),
-            "formula": rdMolDescriptors.CalcMolFormula(mol),
-            "mw": round(Descriptors.MolWt(mol), 2),
-            "logp": round(Descriptors.MolLogP(mol), 2),
-            "tpsa": round(rdMolDescriptors.CalcTPSA(mol), 2),
-            "hbd": int(Lipinski.NumHDonors(mol)),
-            "hba": int(Lipinski.NumHAcceptors(mol)),
-        }
-    except Exception as e:
-        return {"error": f"描述符计算失败：{e}"}
+    return dict(_descriptors_cached(text))
 
 
-def group_counts(smiles: str) -> dict:
-    """常见极性/可电离基团的 SMARTS 计数（会重叠，只作趋势参考）。"""
-    mol = Chem.MolFromSmiles((smiles or "").strip() or "")
-    if mol is None:
-        return {}
-    out = {}
+@lru_cache(maxsize=1)
+def _compiled_groups() -> tuple:
+    """SMARTS 只编译一次（原实现每次比较都重新 MolFromSmarts 12 次）。"""
+    out = []
     for name, smarts, _ in GROUPS:
         try:
             q = Chem.MolFromSmarts(smarts)
-            n = len(mol.GetSubstructMatches(q)) if q is not None else 0
+        except Exception:
+            q = None
+        if q is not None:
+            out.append((name, q))
+    return tuple(out)
+
+
+@lru_cache(maxsize=256)
+def _group_counts_cached(text: str) -> tuple:
+    mol = Chem.MolFromSmiles(text)
+    if mol is None:
+        return ()
+    out = []
+    for name, q in _compiled_groups():
+        try:
+            n = len(mol.GetSubstructMatches(q))
         except Exception:
             continue
         if n:
-            out[name] = n
-    return out
+            out.append((name, n))
+    return tuple(out)
+
+
+def group_counts(smiles: str) -> dict:
+    """常见极性/可电离基团的 SMARTS 计数（会重叠，只作趋势参考）。
+
+    编译后的 SMARTS 与每个输入 SMILES 的计数都有 LRU 缓存。
+    """
+    text = (smiles or "").strip()
+    if not text:
+        return {}
+    return dict(_group_counts_cached(text))
 
 
 def _score(d: dict) -> int:

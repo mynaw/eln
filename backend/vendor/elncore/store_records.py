@@ -7,7 +7,7 @@ from store_schema import ORPHAN, now
 
 class StoreRecordsMixin:
     def samples(self, collection_id=None, keyword="", order="id DESC"):
-        # 药剂是全局库：忽略 collection_id（参数只为兼容旧调用而保留）
+        # 兼容旧调用保留 collection_id 参数；API 层按药剂库筛选直接查 SQL
         sql = "SELECT * FROM samples WHERE 1=1"
         args: list = []
         if keyword:
@@ -34,8 +34,7 @@ class StoreRecordsMixin:
         return self.one("SELECT * FROM samples WHERE id=?", (sid,))
 
     def add_sample(self, **kw) -> int:
-        # 药剂是全局库，不归属任何反应集合（历史 collection_id 列保留但恒为 NULL）
-        kw.pop("collection_id", None)
+        kw["collection_id"] = self._coll_or_default(kw.get("collection_id"), "sample")
         kw.setdefault("created", now())
         kw["updated"] = now()
         cols = ", ".join(kw)
@@ -43,7 +42,8 @@ class StoreRecordsMixin:
         return self.run(f"INSERT INTO samples({cols}) VALUES ({marks})", tuple(kw.values()))
 
     def update_sample(self, sid: int, **kw):
-        kw.pop("collection_id", None)       # 药剂全局库：不允许再写集合归属
+        if "collection_id" in kw:
+            kw["collection_id"] = self._coll_or_default(kw["collection_id"], "sample")
         kw["updated"] = now()
         sets = ", ".join(f"{k}=?" for k in kw)
         self.run(f"UPDATE samples SET {sets} WHERE id=?", tuple(kw.values()) + (sid,))
@@ -145,15 +145,16 @@ class StoreRecordsMixin:
                  (1 if locked else 0, now() if locked else None, oid))
 
     def components(self, rid: int):
-        # 产物统一排最后、收率行最末：详情 / 打印 / PDF / DOCX / Markdown / .eln
-        # 都从这里取数，保证顺序一致（见 2026-12-26 审查 P3）。
+        # 产物/中间体/副产物排最后、收率行最末：详情 / 打印 / PDF / DOCX / Markdown / .eln
+        # 都从这里取数，保证顺序一致（见 2026-12-26 审查 P3、2026-12-29 角色分类）。
         return self.q("""SELECT c.*, s.name AS s_name, s.formula AS s_formula,
                                 s.mw AS s_mw, s.smiles AS s_smiles
                          FROM reaction_components c
                          LEFT JOIN samples s ON s.id = c.sample_id
                          WHERE c.reaction_id=?
-                         ORDER BY CASE c.role WHEN '收率' THEN 2
-                                              WHEN '产物' THEN 1 ELSE 0 END,
+                         ORDER BY CASE WHEN c.role = '收率' THEN 2
+                                       WHEN c.role IN ('产物','中间体','副产物','副作用产物') THEN 1
+                                       ELSE 0 END,
                                   c.id""", (rid,))
 
     def add_component(self, rid: int, **kw) -> int:

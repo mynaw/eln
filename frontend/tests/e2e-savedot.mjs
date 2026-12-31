@@ -3,7 +3,7 @@ import { chromium } from "playwright";
 import fs from "node:fs";
 
 const BASE = process.env.BASE || "http://127.0.0.1:8766";
-const SHOT = "<APP>/_shots/e2e-savedot";
+const SHOT = "D:/workspace/Buddy/23_ELN2/_shots/e2e-savedot";
 fs.mkdirSync(SHOT, { recursive: true });
 const r = [];
 const step = async (n, f) => {

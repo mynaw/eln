@@ -1,4 +1,4 @@
-import { api, labelUrl, printPageUrl } from "../../api";
+import { api, labelUrl, printPageUrl, viewTicketUrls } from "../../api";
 import { Button } from "../../ui";
 import { Download } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
@@ -8,6 +8,7 @@ export function ExportMenu({ kind, id }: { kind: "sample" | "reaction"; id: numb
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<{ filename: string; path: string } | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [viewUrls, setViewUrls] = useState<Record<string, string>>({});
   const anchor = useRef<HTMLSpanElement>(null);
 
   // 浮层固定定位并夹在视口内：既不被详情栏 overflow-y-auto 裁切，也不越出窗口边缘
@@ -28,6 +29,27 @@ export function ExportMenu({ kind, id }: { kind: "sample" | "reaction"; id: numb
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open]);
+
+  // 打印页 / 标签 PDF 在桌面壳会在系统浏览器新标签打开，需预取短时票据
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const refresh = () => {
+      void viewTicketUrls([printPageUrl(kind, id), labelUrl(kind, id)]).then((m) => {
+        if (alive) setViewUrls(m);
+      });
+    };
+    refresh();
+    // 菜单可能长时间停留；提前续期并在窗口重新获得焦点时刷新票据。
+    const timer = window.setInterval(refresh, 240_000);
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [open, kind, id]);
 
   // 后端直接写 exports/ 并回传路径：WebView2 里 <a download> 经常没反应
   const doExport = async (fmt: string) => {
@@ -95,7 +117,7 @@ export function ExportMenu({ kind, id }: { kind: "sample" | "reaction"; id: numb
               </button>
             ))}
             <a
-              href={printPageUrl(kind, id)}
+              href={viewUrls[printPageUrl(kind, id)] || printPageUrl(kind, id)}
               target="_blank"
               rel="noreferrer"
               onClick={() => setOpen(false)}
@@ -104,7 +126,7 @@ export function ExportMenu({ kind, id }: { kind: "sample" | "reaction"; id: numb
               打印页（A4）
             </a>
             <a
-              href={labelUrl(kind, id)}
+              href={viewUrls[labelUrl(kind, id)] || labelUrl(kind, id)}
               target="_blank"
               rel="noreferrer"
               onClick={() => setOpen(false)}

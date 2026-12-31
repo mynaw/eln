@@ -5,6 +5,7 @@ from __future__ import annotations
 from store_schema import now
 import json
 import os
+import reaction_roles
 import sqlite3
 
 
@@ -101,7 +102,7 @@ class StoreMetaMixin:
         fields = dict(snap["fields"])
         fields.pop("id", None)
         if owner_type == "sample":
-            fields.pop("collection_id", None)     # 药剂全局库，不恢复集合归属
+            fields.pop("collection_id", None)     # 恢复内容但不搬动药剂当前所属库
         fields["updated"] = now()
         if owner_type == "sample":
             if self.sample(oid) is None:
@@ -118,7 +119,9 @@ class StoreMetaMixin:
             for b in snap.get("blocks", []):
                 self.add_block("sample", oid, kind=b.get("kind", "text"),
                                content=b.get("content", "{}"),
-                               position=b.get("position", 0))
+                               position=b.get("position", 0),
+                               created=b.get("created") or None,
+                               updated=b.get("updated") or None)
             self.conn.execute(
                 "DELETE FROM drawings WHERE owner_type='sample' AND owner_id=?",
                 (oid,))
@@ -155,18 +158,23 @@ class StoreMetaMixin:
             for c in self.components(oid):
                 self.delete_component(c["id"])
             for c in snap.get("components", []):
-                # 只取真实列；兼容旧快照（components() 联表后带的 s_* 字段不要写入）
-                self.add_component(oid, sample_id=c.get("sample_id"),
-                                   role=c.get("role", "反应物"),
-                                   equivalents=c.get("equivalents"),
-                                   amount=c.get("amount"), unit=c.get("unit"),
-                                   actual=c.get("actual"), label=c.get("label"),
-                                   mw=c.get("mw"), source=c.get("source"))
+                # 只取真实列；兼容旧快照（components() 联表后带的 s_* 字段不要写入）。
+                # 字段清单统一取 reaction_roles.COMPONENT_COPY_FIELDS，避免恢复时
+                # 漏掉 functions / is_desired_product / impurity_class 等新增列。
+                kw = {k: c.get(k) for k in reaction_roles.COMPONENT_COPY_FIELDS
+                      if k in c}
+                kw.setdefault("role", "反应物")
+                if "is_desired_product" not in kw:
+                    # 旧快照没有该列：沿用迁移口径，把旧「产物」行视为目标产物
+                    kw["is_desired_product"] = 1 if kw["role"] == "产物" else 0
+                self.add_component(oid, **kw)
             self.clear_blocks("reaction", oid)
             for b in snap.get("blocks", []):
                 self.add_block("reaction", oid, kind=b.get("kind", "text"),
                                content=b.get("content", "{}"),
-                               position=b.get("position", 0))
+                               position=b.get("position", 0),
+                               created=b.get("created") or None,
+                               updated=b.get("updated") or None)
             self.conn.execute(
                 "DELETE FROM drawings WHERE owner_type='reaction' AND owner_id=?",
                 (oid,))

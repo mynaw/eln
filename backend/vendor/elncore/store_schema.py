@@ -91,13 +91,17 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS collections (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     name      TEXT NOT NULL,
-    parent_id INTEGER REFERENCES collections(id) ON DELETE CASCADE
+    parent_id INTEGER REFERENCES collections(id) ON DELETE CASCADE,
+    kind      TEXT NOT NULL DEFAULT 'reaction',   -- 'reaction' 反应库 / 'sample' 药剂库，同级互不隶属
+    is_default INTEGER DEFAULT 0,                -- 每类恰有一个默认库，禁止删除整库
+    locked    INTEGER DEFAULT 0                  -- 库级锁定：含子库禁止新增/移动/改名/删除
 );
 
 CREATE TABLE IF NOT EXISTS samples (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     code          TEXT,
     name          TEXT NOT NULL,
+    name_en       TEXT,                       -- 英文名（与中文名 name 并列）
     cas           TEXT,
     smiles        TEXT,
     molfile       TEXT,
@@ -116,6 +120,7 @@ CREATE TABLE IF NOT EXISTS samples (
     storage_cond  TEXT,
     opened_date   TEXT,
     stock_min     TEXT,
+    location_path TEXT,                 -- 层级库位：设备/层架/盒/孔
     hazard        TEXT,
     sds_url       TEXT,
     hazard_class  TEXT,
@@ -157,6 +162,7 @@ CREATE TABLE IF NOT EXISTS reaction_components (
     unit        TEXT,
     actual      REAL,               -- 实测称量（固定存克），驱动实际产率
     label       TEXT,
+    ref_code    TEXT,               -- 手填编号/名称（按反应式回填结构后保留）
     mw          REAL,               -- 手动摩尔质量；关联药剂为空时用它算用量
     source      TEXT                -- 来源：'scheme' = 反应式自动生成；NULL = 手动
 );
@@ -210,6 +216,37 @@ CREATE TABLE IF NOT EXISTS record_versions (
     PRIMARY KEY (owner_type, owner_id, kind)
 );
 
+-- 审计追踪（append-only，哈希链防篡改；对齐 ALCOA+ / 21 CFR Part 11）
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT NOT NULL,              -- UTC ISO-8601
+    actor     TEXT NOT NULL,              -- 操作者（账户名或 local）
+    action    TEXT NOT NULL,              -- create / update / delete / sign / restore ...
+    kind      TEXT,                       -- sample / reaction / component / attachment ...
+    oid       INTEGER,
+    summary   TEXT,                       -- 可读摘要
+    before    TEXT,                       -- JSON 摘要（无大字段）
+    after     TEXT,                       -- JSON 摘要
+    prev_hash TEXT,                       -- 上一条哈希
+    hash      TEXT NOT NULL               -- SHA-256 链式摘要
+);
+
+-- 库存消耗流水（每次实际投料/手动消耗留痕；deduct_key 保证组分重复编辑不重复扣减）
+CREATE TABLE IF NOT EXISTS stock_consumption (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    sample_id     INTEGER NOT NULL,
+    reaction_id   INTEGER,
+    component_id  INTEGER,
+    deduct_key    TEXT,
+    amount        REAL,
+    unit          TEXT,
+    deducted      REAL,
+    actor         TEXT,
+    note          TEXT,
+    created       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cons_sample ON stock_consumption(sample_id);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
@@ -220,17 +257,22 @@ CREATE INDEX IF NOT EXISTS idx_reactions_coll ON reactions(collection_id);
 CREATE INDEX IF NOT EXISTS idx_att_owner ON attachments(owner_type, owner_id);
 CREATE INDEX IF NOT EXISTS idx_draw_owner ON drawings(owner_type, owner_id);
 CREATE INDEX IF NOT EXISTS idx_blocks_owner ON blocks(owner_type, owner_id, position);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE INDEX IF NOT EXISTS idx_audit_obj ON audit_log(kind, oid);
 """
 
-ROLES = ["反应物", "试剂", "催化剂", "溶剂", "产物"]
+from reaction_roles import SAMPLE_MAIN_CATEGORIES, FUNCTION_TAGS  # noqa: E402
+
+# 兼容旧导出：新的药剂标签词表（主类别 + 功能标签）
+ROLES = list(SAMPLE_MAIN_CATEGORIES) + list(FUNCTION_TAGS)
 
 
 def parse_roles(text) -> list:
-    """把存库的 "反应物,催化剂" 拆成角色列表；兼容中文逗号与 / 分隔。"""
+    """把逗号分隔的标签拆成列表；兼容中文逗号，不再按 / 拆（新标签含「高纯/专用试剂」等）。"""
     if not text:
         return []
     out: list = []
-    for part in str(text).replace("，", ",").replace("/", ",").split(","):
+    for part in str(text).replace("，", ",").split(","):
         p = part.strip()
         if p and p not in out:
             out.append(p)

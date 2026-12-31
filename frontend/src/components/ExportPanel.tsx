@@ -5,7 +5,7 @@ import type { Collection } from "../api";
 import type { Selection } from "../App";
 import { Button } from "../ui";
 
-type Kind = "docx" | "pdf" | "eln";
+type Kind = "docx" | "pdf" | "eln" | "isa" | "animl";
 
 /** 设置 → 导出：矢量 DOCX / 矢量 PDF / .eln(RO-Crate) 标准包。 */
 export default function ExportPanel({
@@ -33,14 +33,14 @@ export default function ExportPanel({
     setErr(null);
   };
 
-  const elnScopeName =
-    scope === "all" ? "" : collections.find((c) => String(c.id) === scope)?.name ?? "所选";
+  const elnScope = scope === "all" ? undefined : collections.find((c) => String(c.id) === scope);
+  const elnScopeName = scope === "all" ? "" : elnScope?.name ?? "所选";
 
   const doBatch = async () => {
     setBatchBusy(true); setErr(null); setBatchResult(null);
     try {
-      // 药剂是全局库，批量 PDF 选药剂时不按集合过滤
-      const body = batchScope === "all" || batchKind === "sample"
+      // 药剂库与反应库各自按所选库过滤（all 为全库）
+      const body = batchScope === "all"
         ? { kind: batchKind, title: batchTitle }
         : { kind: batchKind, collection_id: Number(batchScope), title: batchTitle };
       const r = await api.batchPdf(body);
@@ -84,8 +84,7 @@ export default function ExportPanel({
   return (
     <div className="space-y-4 text-[12.5px]">
       <p className="text-faint">
-        导出为通用文档或跨 ELN 交换包。DOCX / PDF 里的结构式与反应式都是
-        <strong className="text-ink">矢量图</strong>，放大不糊；.eln 是 RO-Crate 1.1 标准包。
+        DOCX / PDF 为矢量导出；.eln 为 RO-Crate 1.1，另支持 ISA-Tab 与 AnIML 0.90。
       </p>
 
       {saved && (
@@ -105,7 +104,7 @@ export default function ExportPanel({
         </div>
       )}
 
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 gap-2">
         <button
           disabled={!canRecord || !!busy}
           onClick={() => void doExport("docx")}
@@ -124,14 +123,26 @@ export default function ExportPanel({
           <span className="font-medium">PDF</span>
           <span className="text-[10.5px] text-faint">{recordLabel} · 矢量</span>
         </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
         <button
-          disabled={!!busy}
-          onClick={() => void doExport("eln")}
+          disabled={!canRecord || !!busy}
+          onClick={() => void doExport("isa")}
+          title="ISA-Tab 元数据 zip（i_ / s_ / a_）"
           className="flex flex-col items-center gap-1.5 rounded-lg border border-line bg-canvas px-2 py-3 text-center hover:border-accent-line disabled:opacity-40"
         >
-          {busy === "eln" ? <Loader2 size={18} className="animate-spin" /> : <FileArchive size={18} className="text-accent" />}
-          <span className="font-medium">.eln 包</span>
-          <span className="text-[10.5px] text-faint">RO-Crate 1.1</span>
+          {busy === "isa" ? <Loader2 size={18} className="animate-spin" /> : <FileArchive size={18} className="text-accent" />}
+          <span className="font-medium">ISA-Tab</span>
+        </button>
+        <button
+          disabled={!canRecord || !!busy}
+          onClick={() => void doExport("animl")}
+          title="AnIML 0.90 核心 XML 元数据"
+          className="flex flex-col items-center gap-1.5 rounded-lg border border-line bg-canvas px-2 py-3 text-center hover:border-accent-line disabled:opacity-40"
+        >
+          {busy === "animl" ? <Loader2 size={18} className="animate-spin" /> : <FileText size={18} className="text-accent" />}
+          <span className="font-medium">AnIML 0.90</span>
         </button>
       </div>
 
@@ -153,20 +164,24 @@ export default function ExportPanel({
         >
           <option value="all">整库（全部药剂与反应）</option>
           {collections.map((c) => (
-            <option key={c.id} value={String(c.id)}>集合：{c.name}</option>
+            <option key={c.id} value={String(c.id)}>
+              {c.kind === "sample" ? "药剂库" : "反应库"}：{c.name}
+            </option>
           ))}
         </select>
         <p className="mt-1.5 text-[10.5px] leading-4 text-faint" data-testid="eln-scope-note">
           {scope === "all"
             ? "整库导出：全部药剂 + 全部反应。"
-            : `当前范围：${elnScopeName} 集合反应 + 全库药剂（药剂为全局库，始终全部导出）。`}
+            : elnScope?.kind === "sample"
+              ? `当前范围：${elnScopeName} 药剂库（仅导出该库药剂）。`
+              : `当前范围：${elnScopeName} 反应库 + 关联药剂（跨所有药剂库）。`}
         </p>
         <div className="mt-2">
           <Button
             disabled={!!busy}
             onClick={() => void doExport("eln")}
           >
-            <Download size={12} /> 下载 .eln 包
+            {busy === "eln" ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />} 下载 .eln 包
           </Button>
         </div>
       </div>
@@ -187,7 +202,7 @@ export default function ExportPanel({
               value="all"
               disabled
               data-testid="batch-scope"
-              title="药剂为全局库，始终导出全部药剂"
+              title="跨全部药剂库导出关联药剂"
               className="h-8 cursor-not-allowed rounded-md border border-line bg-canvas px-2 text-[12px] text-muted outline-none"
             >
               <option value="all">全库药剂（全部）</option>
@@ -197,17 +212,19 @@ export default function ExportPanel({
               data-testid="batch-scope"
               className="h-8 rounded-md border border-line bg-surface px-2 text-[12px] outline-none focus:border-accent-line">
               <option value="all">全部反应</option>
-              {collections.map((c) => <option key={c.id} value={String(c.id)}>集合：{c.name}</option>)}
+              {collections.filter((c) => c.kind !== "sample").map((c) => (
+                <option key={c.id} value={String(c.id)}>反应库：{c.name}</option>
+              ))}
             </select>
           )}
         </div>
         {batchKind === "sample" ? (
           <p className="mt-1.5 text-[10.5px] leading-4 text-faint" data-testid="batch-sample-note">
-            药剂为全局库，始终导出全部药剂，不受当前集合筛选影响。
+            关联药剂跨所有药剂库导出，不受当前反应库筛选影响。
           </p>
         ) : (
           <p className="mt-1.5 text-[10.5px] leading-4 text-faint" data-testid="batch-reaction-note">
-            批量 PDF 仅导出所选范围内的反应；需要药剂标签/报告请把类型切到「药剂」。
+            批量 PDF 仅导出所选范围内的反应；也可在反应列表点「⋯」→ 多选导出反应，只导出勾选的几个。
           </p>
         )}
         <input value={batchTitle} onChange={(e) => setBatchTitle(e.target.value)}
@@ -223,17 +240,21 @@ export default function ExportPanel({
               已保存 {batchResult.filename}（{batchResult.count} 条）
             </span>
           )}
+          {batchResult && (
+            <button type="button" onClick={() => void openFolder()}
+              className="text-[11px] text-accent hover:underline">
+              打开 exports 文件夹
+            </button>
+          )}
         </div>
         <p className="mt-1.5 text-[10.5px] leading-4 text-faint">
-          每条约 3 秒，一次最多 50 条；生成后点下方「打开 exports 文件夹」查看。
+          一次最多 50 条。
         </p>
       </div>
 
       {err && <p className="text-[11.5px] text-red-600">{err}</p>}
       <p className="text-[10.5px] leading-4 text-faint">
-        文件直接保存到数据目录的 exports/ 文件夹（界面会显示完整路径），不弹保存窗口。
-        DOCX 用 SVG + PNG 兜底：新版 Word / WPS 显示矢量，老版本退回清晰位图；PDF 直接嵌
-        矢量路径。.eln 含 ro-crate-metadata.json 与每条记录的结构文件，可被开源 ELN 识别。
+        文件直接保存到数据目录 exports/，不弹保存窗口。
       </p>
     </div>
   );

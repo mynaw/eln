@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import chemview
@@ -22,6 +22,7 @@ from .attachment_paths import resolve_attachment_path
 from .db import connect, loads, one, rows
 from .sample_sort import sort_samples
 from .config import db_path
+from .service import src_import
 
 router = APIRouter(prefix="/api")
 
@@ -40,21 +41,23 @@ def get_conn() -> Iterator:
 
 
 def _collection_paths(conn) -> dict[int, str]:
-    """id → "父集合 / 子集合"，用于详情页显示归属。"""
-    items = rows(conn.execute("SELECT id, name, parent_id FROM collections"))
-    by_id = {r["id"]: r for r in items}
-    out: dict[int, str] = {}
-
-    def walk(cid: int, depth: int = 0) -> str:
-        if cid not in by_id or depth > 6:
-            return ""
-        node = by_id[cid]
-        parent = walk(node["parent_id"], depth + 1) if node["parent_id"] else ""
-        return f"{parent} / {node['name']}" if parent else node["name"]
-
-    for cid in by_id:
-        out[cid] = walk(cid)
-    return out
+    """id → 库名，用于详情页显示归属。"""
+    # [子库功能已注释 2026-12-30，代码保留待恢复] 原「id → 父集合 / 子集合」
+    # items = rows(conn.execute("SELECT id, name, parent_id FROM collections"))
+    # by_id = {r["id"]: r for r in items}
+    # out: dict[int, str] = {}
+    #
+    # def walk(cid: int, depth: int = 0) -> str:
+    #     if cid not in by_id or depth > 6:
+    #         return ""
+    #     node = by_id[cid]
+    #     parent = walk(node["parent_id"], depth + 1) if node["parent_id"] else ""
+    #     return f"{parent} / {node['name']}" if parent else node["name"]
+    #
+    # for cid in by_id:
+    #     out[cid] = walk(cid)
+    # return out
+    return {r["id"]: r["name"] for r in rows(conn.execute("SELECT id, name FROM collections"))}
 
 
 def _attachments(conn, owner_type: str, owner_id: int) -> list[dict[str, Any]]:
@@ -75,17 +78,31 @@ def _blocks(conn, owner_type: str, owner_id: int) -> list[dict[str, Any]]:
     items = rows(conn.execute(
         "SELECT id, kind, content, position, created, updated FROM blocks "
         "WHERE owner_type=? AND owner_id=? ORDER BY position, id", (owner_type, owner_id)))
+    from .service import src_import
+    blocktext = src_import("blocktext")
     out = []
     for b in items:
-        out.append({"id": b["id"], "kind": b["kind"], "content": loads(b["content"], {}),
+        out.append({"id": b["id"], "kind": b["kind"],
+                    "content": blocktext.ui_safe(b["kind"], loads(b["content"], {})),
                     "created": b["created"] or "", "updated": b["updated"] or ""})
     return out
 
 
 def _drawings(conn, owner_type: str, owner_id: int) -> list[dict[str, Any]]:
-    return rows(conn.execute(
-        "SELECT id, title, kind, smiles, svg FROM drawings "
+    items = rows(conn.execute(
+        "SELECT id, title, kind, smiles, svg, ket FROM drawings "
         "WHERE owner_type=? AND owner_id=? ORDER BY id DESC", (owner_type, owner_id)))
+    for d in items:
+        ket = d.pop("ket", None) or ""
+        if d.get("svg") and ket:
+            try:
+                # 修复 Ketcher 快照里缺中文字形的文本行（只影响含画板文字的 SVG）。
+                from .service import src_import
+                ksvg = src_import("ketcher_svg")
+                d["svg"] = ksvg.repair_ketcher_svg(d["svg"], ket)
+            except Exception:                   # noqa: BLE001 —— 修不了保留原图
+                pass
+    return items
 
 
 def _collection_filter(value: str | None) -> tuple[str, tuple]:
@@ -116,13 +133,18 @@ def health() -> dict[str, Any]:
 
 
 @router.get("/collections")
-def collections(conn=Depends(get_conn)) -> dict[str, Any]:
+def collections(kind: str | None = None, conn=Depends(get_conn)) -> dict[str, Any]:
+    """药剂库与反应库同级互不隶属；kind=sample|reaction 过滤，缺省返回全部。"""
+    where = " WHERE c.kind=?" if kind in ("sample", "reaction") else ""
+    args = (kind,) if where else ()
     items = rows(conn.execute(
-        """SELECT c.id, c.name, c.parent_id,
-                  0 AS samples,   -- 药剂是全局库，不归属反应集合
+        f"""SELECT c.id, c.name, c.parent_id, c.kind,
+                  COALESCE(c.is_default, 0) AS is_default,
+                  COALESCE(c.locked, 0) AS locked,
+                  (SELECT COUNT(*) FROM samples s WHERE s.collection_id=c.id) AS samples,
                   (SELECT COUNT(*) FROM reactions r WHERE r.collection_id=c.id) AS reactions
-           FROM collections c ORDER BY c.name"""))
-    orphan_s = 0   # 药剂是全局库，无「未归属集合」概念
+           FROM collections c{where} ORDER BY COALESCE(c.is_default,0) DESC, c.name""", args))
+    orphan_s = conn.execute("SELECT COUNT(*) FROM samples WHERE collection_id IS NULL").fetchone()[0]
     orphan_r = conn.execute("SELECT COUNT(*) FROM reactions WHERE collection_id IS NULL").fetchone()[0]
     return {"items": items, "orphan": {"samples": orphan_s, "reactions": orphan_r}}
 
@@ -182,19 +204,19 @@ def all_tags(conn=Depends(get_conn)) -> dict[str, Any]:
 def samples(collection: str | None = None, q: str | None = None,
             tags: list[str] | None = Query(None),
             conn=Depends(get_conn)) -> list[dict[str, Any]]:
-    # 药剂是全局库：忽略 collection 参数，恒取全库（仅反应按集合过滤）
-    where, args = "", ()
+    where, args = _collection_filter(collection)
+    where = where.format(col="s.collection_id")
     if q:
-        where += " AND (s.name LIKE ? OR s.code LIKE ? OR s.cas LIKE ?)"
+        where += " AND (s.name LIKE ? OR s.name_en LIKE ? OR s.code LIKE ? OR s.cas LIKE ?)"
         like = f"%{q}%"
-        args = args + (like, like, like)
+        args = args + (like, like, like, like)
     # 标签筛选：可重复参数 ?tags=a&tags=b，含任一即命中（OR）。
     # 用 SQLite JSON1 按 JSON 值比较，不再对 JSON 文本做 LIKE（引号/反斜杠/逗号标签会漏）。
     tag_sql, tag_args = _tag_filter("s", tags)
     where += tag_sql
     args = args + tag_args
     items = rows(conn.execute(
-        f"""SELECT s.id, s.code, s.name, s.cas, s.formula, s.mw, s.purity, s.state,
+        f"""SELECT s.id, s.code, s.name, s.name_en, s.cas, s.formula, s.mw, s.purity, s.state,
                    s.location, s.collection_id, s.updated, s.roles, s.tags, s.anomer,
                    CASE WHEN s.molfile IS NOT NULL OR (s.smiles IS NOT NULL AND s.smiles<>'')
                         THEN 1 ELSE 0 END AS has_mol
@@ -206,6 +228,7 @@ def samples(collection: str | None = None, q: str | None = None,
 @router.get("/reactions")
 def reactions(collection: str | None = None, q: str | None = None,
               tags: list[str] | None = Query(None),
+              role_code: str | None = None,
               conn=Depends(get_conn)) -> list[dict[str, Any]]:
     where, args = _collection_filter(collection)
     where = where.format(col="r.collection_id")
@@ -216,6 +239,16 @@ def reactions(collection: str | None = None, q: str | None = None,
     tag_sql, tag_args = _tag_filter("r", tags)
     where += tag_sql
     args = args + tag_args
+    if role_code:
+        _roles = src_import("reaction_roles")
+        try:
+            allowed = _roles.expand_role_code(role_code)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        placeholders = ",".join("?" for _ in allowed)
+        where += (f" AND EXISTS (SELECT 1 FROM reaction_components rc"
+                  f" WHERE rc.reaction_id=r.id AND rc.role IN ({placeholders}))")
+        args = args + tuple(allowed)
     items = rows(conn.execute(
         f"""SELECT r.id, r.code, r.title, r.conditions, r.yield_pct, r.tags,
                    r.collection_id, r.updated, r.locked,
@@ -233,6 +266,7 @@ def sample_detail(sid: int, conn=Depends(get_conn)) -> dict[str, Any]:
     if rec is None:
         raise HTTPException(404, "药剂不存在")
     rec.pop("molfile", None)              # 结构走 SVG 接口，不往 JSON 里塞大块文本
+    rec["collection_path"] = _collection_paths(conn).get(rec.get("collection_id") or -1, "")
     return {
         "kind": "sample",
         "record": rec,
@@ -260,7 +294,8 @@ def reaction_detail(rid: int, conn=Depends(get_conn)) -> dict[str, Any]:
     coll = _collection_paths(conn)
     rec["collection_path"] = coll.get(rec.get("collection_id") or -1, "")
     comps = rows(conn.execute(
-        """SELECT rc.id, rc.role, rc.equivalents, rc.amount, rc.unit, rc.actual, rc.label, rc.mw,
+        """SELECT rc.id, rc.role, rc.functions, rc.equivalents, rc.amount, rc.unit, rc.actual, rc.label, rc.ref_code, rc.mw,
+                  rc.is_desired_product, rc.impurity_class,
                   s.id AS sample_id, s.name AS s_name, s.code AS s_code,
                   s.mw AS s_mw, s.formula AS s_formula,
                   CASE WHEN s.molfile IS NOT NULL OR (s.smiles IS NOT NULL AND s.smiles<>'')
@@ -268,7 +303,44 @@ def reaction_detail(rid: int, conn=Depends(get_conn)) -> dict[str, Any]:
            FROM reaction_components rc
            LEFT JOIN samples s ON s.id = rc.sample_id
            WHERE rc.reaction_id=?
-           ORDER BY CASE rc.role WHEN '收率' THEN 2 WHEN '产物' THEN 1 ELSE 0 END, rc.id""", (rid,)))
+           ORDER BY CASE WHEN rc.role = '收率' THEN 2
+                         WHEN rc.role IN ('产物','中间体','副产物','副作用产物') THEN 1
+                         ELSE 0 END, rc.id""", (rid,)))
+    # 功能标签（逗号分隔 → 数组）；每行摩尔量（mmol，与计算引擎同源）
+    from .service import src_import as _src_import
+    _roles = _src_import("reaction_roles")
+    for c in comps:
+        c["function_tags"] = _roles.split_tags(c.pop("functions", None))
+        c["casreact_code"] = _roles.casreact_code(c.get("role"))
+    # 表头列顺序：角色 物质 摩尔质量 用量 摩尔量 当量
+    try:
+        stoich = src_import("stoich")
+    except Exception:                              # noqa: BLE001 计算失败不影响详情
+        stoich = None
+    for c in comps:
+        mm = None
+        if stoich is not None:
+            try:
+                mm = stoich.row_mmol(c)
+            except Exception:                      # noqa: BLE001
+                mm = None
+        c["mmol"] = round(mm, 4) if mm is not None else None
+        # 由反应式自动建的组分 label 存的是 SMILES：标记给前端画结构图，而不是显示原始 SMILES 文本
+        lab = (c.get("label") or "").strip()
+        is_smi = False
+        if not c.get("sample_id") and len(lab) >= 2 and not any(ch.isspace() for ch in lab):
+            try:
+                from rdkit import Chem
+                mol = Chem.MolFromSmiles(lab)
+                is_smi = bool(
+                    mol is not None and mol.GetNumAtoms() > 0
+                    # 短 SMILES（如 CCO / CO）也有键，应画结构；单原子短串（Na / Cl）仍按文本显示
+                    and (mol.GetNumBonds() > 0 or len(lab) >= 6)
+                    and not all(a.GetAtomicNum() == 0 for a in mol.GetAtoms())
+                )
+            except Exception:                      # noqa: BLE001
+                is_smi = False
+        c["label_is_smiles"] = is_smi
     return {
         "kind": "reaction",
         "record": rec,
@@ -337,6 +409,44 @@ def attachment(aid: int, download: int = 0, conn=Depends(get_conn)):
     return resp
 
 
+class ViewTicketsIn(BaseModel):
+    # 只用于打开少量链接；限制数量和单项长度，避免登录用户用超大列表放大
+    # 去重/签票的 CPU 与响应内存（2026-12-30 复审 R8）。
+    paths: list[str] = Field(default_factory=list, max_length=50)
+
+
+@router.post("/view-tickets")
+def view_tickets(p: ViewTicketsIn) -> dict:
+    """为桌面壳在系统浏览器打开同源只读链接签发短时票据。
+
+    pywebview 的 target=_blank 会交给外部浏览器，外部浏览器没有 WebView2 的
+    登录 cookie；前端先拿票据拼到链接上，即可正常查看附件 / 打印页 / 标签 PDF。
+    """
+    from . import view_ticket
+    from .auth import current
+    from .config import auth_on
+
+    if any(len(x or "") > 2048 for x in p.paths):
+        raise HTTPException(400, "单个票据路径过长（最多 2048 字符）")
+    paths = list(dict.fromkeys((x or "").split("#", 1)[0] for x in p.paths))
+    bad = [x for x in paths if not view_ticket.allowed_path(x)]
+    if bad:
+        raise HTTPException(400, "不允许为该路径签发访问票据")
+    if not paths:
+        return {"ok": True, "urls": {}, "expires_in": 0}
+    if not auth_on():
+        return {"ok": True, "urls": {x: x for x in paths}, "expires_in": 0}
+    me = current()
+    if not me:
+        raise HTTPException(401, "未登录")
+    out: dict[str, str] = {}
+    ttl = 0
+    for path in paths:
+        token, ttl = view_ticket.issue(path, str(db_path()), me)
+        out[path] = view_ticket.with_ticket(path, token)
+    return {"ok": True, "urls": out, "expires_in": ttl}
+
+
 class ClientLog(BaseModel):
     message: str
     stack: str | None = None
@@ -356,14 +466,10 @@ def client_log(p: ClientLog) -> dict:
 @router.get("/ui-ready")
 def ui_ready(request: Request) -> dict:
     """前端挂载后打一次卡：用来区分「窗口没出现」和「窗口出现了但没渲染」。"""
-    from datetime import datetime
-
-    from .config import DATA_DIR
+    from .logging_setup import append_ui_line
 
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with (DATA_DIR / "ui.log").open("a", encoding="utf-8") as fh:
-            fh.write(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S%z}  {request.headers.get('user-agent','')[:120]}\n")
+        append_ui_line(request.headers.get("user-agent", "")[:120])
     except OSError:
         pass
     return {"ok": True}
@@ -373,52 +479,3 @@ def ui_ready(request: Request) -> dict:
 def openapi_hint() -> JSONResponse:
     """前端以后由 OpenAPI 生成客户端，这里给个固定入口方便对照。"""
     return JSONResponse({"schema": "/openapi.json", "docs": "/docs"})
-
-
-# ---------------------------------------------------------------- 日志查看
-
-_LOG_FILES = {
-    "app": "app.log",        # 主日志：启动、慢请求、未捕获异常、前端 JS 错误
-    "ui": "ui.log",          # 前端挂载心跳：区分「窗口没出现」与「没渲染」
-    "fatal": "fatal.log",    # 解释器级崩溃
-}
-
-
-@router.get("/logs")
-def read_logs(request: Request, name: str = Query("app"), lines: int = Query(200)) -> dict:
-    """读日志尾部（最多 500 行），供设置页「日志」tab 自查。
-
-    2026-12-19：账户模式下全局日志只给管理员看（普通用户会看到其他账户的路径/信息）。
-    """
-    from .auth import COOKIE, is_admin, session_user
-    from .config import auth_on
-    if auth_on() and not is_admin(session_user(request.cookies.get(COOKIE))):
-        raise HTTPException(403, "只有管理员能查看全局日志")
-    if name not in _LOG_FILES:
-        raise HTTPException(400, f"日志只支持 {', '.join(_LOG_FILES)}")
-    from .config import DATA_DIR
-
-    lines = max(1, min(lines, 500))
-    path = DATA_DIR / _LOG_FILES[name]
-    if not path.is_file():
-        return {"name": name, "path": str(path), "lines": [], "size": 0}
-    data = path.read_text("utf-8", errors="replace")
-    tail = data.splitlines()[-lines:]
-    stat = path.stat()
-    return {"name": name, "path": str(path), "lines": tail, "size": stat.st_size}
-
-
-@router.post("/logs/open-folder")
-def open_logs_folder(request: Request) -> dict:
-    """在系统文件管理器里打开数据目录（日志所在处；账户模式下仅管理员）。"""
-    from .auth import COOKIE, is_admin, session_user
-    from .config import DATA_DIR, auth_on
-    if auth_on() and not is_admin(session_user(request.cookies.get(COOKIE))):
-        raise HTTPException(403, "只有管理员能打开数据目录")
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        os.startfile(str(DATA_DIR))              # noqa: S606  Windows 资源管理器
-    except Exception as exc:                      # noqa: BLE001
-        raise HTTPException(500, f"打开日志目录失败：{exc}")
-    return {"ok": True, "path": str(DATA_DIR)}

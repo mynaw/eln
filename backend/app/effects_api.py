@@ -12,7 +12,10 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from functools import lru_cache
 import math
+from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -30,6 +33,48 @@ BLUE = (0.16, 0.42, 0.82)
 AMBER = (0.96, 0.62, 0.05)
 PURPLE = (0.48, 0.36, 0.72)
 NEUTRAL = (0.86, 0.87, 0.89)
+
+_SVG_CACHE: OrderedDict[str, str] = OrderedDict()
+_SVG_CACHE_LOCK = Lock()
+_SVG_CACHE_MAX = 48          # 约 48 张 SVG（每张 ~10-15KB），弱机上也只占 <1MB
+
+
+@lru_cache(maxsize=24)       # 小容量：键包含 molfile，避免大结构时缓存膨胀
+def _scan_groups_cached(smiles: str, molblock: str) -> tuple:
+    """按 molfile 解析的同一 mol 做基团扫描。
+
+    关键：hit['atoms'] 的索引必须与 effects_svg 绘图的 mol 原子顺序一致。
+    以前按 SMILES 重新解析扫描，Ketcher/重新编号的 molfile 会因 canonical
+    SMILES 的原子顺序不同而高亮错原子。键含 smiles/molfile，数据或结构变化
+    自动 miss；只缓存不可变 tuple，调用方拿到的是新 dict。
+    """
+    effects = src_import("effects")
+    mol = None
+    if molblock or smiles:
+        chem_mod = src_import("chem")
+        mol = chem_mod.mol_from_record({"smiles": smiles or None,
+                                       "molfile": molblock or None})
+    hits = effects.scan_molecule(smiles or "", mol=mol)
+    out = []
+    for hit in hits:
+        rec = hit.get("rec") or {}
+        out.append((
+            rec.get("name") or "", hit.get("fragment") or "",
+            tuple(sorted(int(a) for a in (hit.get("atoms") or []))),
+            rec.get("cls") or "", rec.get("sp"), rec.get("sm"), rec.get("sp_plus"),
+            rec.get("ind") or "", rec.get("mes") or "", rec.get("dominant") or "",
+            rec.get("aromatic") or "", rec.get("note") or "",
+        ))
+    return tuple(out)
+
+
+def _groups_from_cache(smiles: str, molblock: str) -> list[dict]:
+    return [
+        {"name": r[0], "fragment": r[1], "atoms": list(r[2]), "cls": r[3],
+         "sp": r[4], "sm": r[5], "sp_plus": r[6], "ind": r[7], "mes": r[8],
+         "dominant": r[9], "aromatic": r[10], "note": r[11]}
+        for r in _scan_groups_cached(smiles, molblock)
+    ]
 
 
 def _alpha(rgb: tuple[float, float, float], a: float):
@@ -76,25 +121,9 @@ def effects_info(sid: int) -> dict:
         if not ok:
             return result
 
-        groups = []
-        for hit in effects.scan_molecule(smiles):
-            rec = hit.get("rec") or {}
-            atoms = sorted(int(a) for a in (hit.get("atoms") or []))
-            groups.append({
-                "name": rec.get("name") or "",
-                "fragment": hit.get("fragment") or "",
-                "atoms": atoms,
-                "cls": rec.get("cls") or "",
-                "sp": rec.get("sp"),
-                "sm": rec.get("sm"),
-                "sp_plus": rec.get("sp_plus"),
-                "ind": rec.get("ind") or "",
-                "mes": rec.get("mes") or "",
-                "dominant": rec.get("dominant") or "",
-                "aromatic": rec.get("aromatic") or "",
-                "note": rec.get("note") or "",
-            })
-        result["groups"] = groups
+        # 用与绘图相同的 molfile 原子顺序算高亮索引；SMILES 仅作缓存键/回退。
+        # 结果按 (smiles, molfile) 缓存在进程内（小容量 LRU），重复打开不再扫键。
+        result["groups"] = _groups_from_cache(smiles, row["molfile"] or "")
         return result
 
 
@@ -151,6 +180,12 @@ def effects_svg(sid: int, mode: str = Query("inductive"),
         headers = {"Cache-Control": "no-cache", "ETag": tag}
         if request is not None and request.headers.get("if-none-match") == tag:
             return Response(status_code=304, headers=headers)
+        with _SVG_CACHE_LOCK:
+            cached_svg = _SVG_CACHE.get(tag)
+            if cached_svg is not None:
+                _SVG_CACHE.move_to_end(tag)
+                return Response(content=cached_svg,
+                                media_type="image/svg+xml; charset=utf-8", headers=headers)
         mol = _load_mol(chem, row)
 
     mol = Chem.Mol(mol)
@@ -216,5 +251,9 @@ def effects_svg(sid: int, mode: str = Query("inductive"),
     )
     drawer.FinishDrawing()
     svg = drawer.GetDrawingText()
+    with _SVG_CACHE_LOCK:
+        _SVG_CACHE[tag] = svg
+        while len(_SVG_CACHE) > _SVG_CACHE_MAX:
+            _SVG_CACHE.popitem(last=False)
     return Response(content=svg, media_type="image/svg+xml; charset=utf-8",
                     headers=headers)

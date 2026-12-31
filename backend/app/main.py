@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+from sqlite3 import IntegrityError as _SqliteIntegrityError
 from sqlite3 import OperationalError as _SqliteError
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import barcode_api, inventory_api, search_api
 from . import auth
 from .admin_api import router as admin_router
 from .body_limit import BodyLimitMiddleware
@@ -157,10 +159,33 @@ async def auth_guard(request: Request, call_next):
             return JSONResponse({"detail": "未开启账户模式，仅允许本机访问"}, status_code=403)
         return await call_next(request)
 
-    protected = path.startswith("/api") or path.startswith("/print/")
+    protected = (path.startswith("/api") or path.startswith("/print/")
+                 or path in ("/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect"))
     # 登录页需要在未登录状态下更新 CAS Key（仅写本机 DPAPI 密文，不含实验数据）
     if not protected or path.startswith(("/api/auth/", "/api/cas-key")):
         return await call_next(request)
+
+    # 桌面壳 <a target="_blank"> 会交给系统浏览器打开，不共享 WebView2 的登录
+    # cookie；已登录前端预先签发的短时票据可让同源 GET 在系统浏览器正常访问。
+    # 票据仅限本机发起、路径与绑定数据库完全一致，5 分钟过期。
+    if request.method in ("GET", "HEAD") and _is_local(request):
+        ticket = request.query_params.get("ticket")
+        if ticket:
+            from . import view_ticket
+
+            qs = request.url.query
+            parts = [kv for kv in qs.split("&") if kv and not kv.startswith("ticket=")]
+            matched_path = request.url.path + ("?" + "&".join(parts) if parts else "")
+            rec = view_ticket.verify(ticket, matched_path)
+            if rec:
+                db_token = set_db_override(rec["db"])
+                user_token = auth.set_current(rec["user"])
+                try:
+                    ensure_db()
+                    return await call_next(request)
+                finally:
+                    auth.reset_current(user_token)
+                    reset_db_override(db_token)
 
     user = auth.session_user(request.cookies.get(auth.COOKIE))
     if not user:
@@ -187,6 +212,26 @@ async def sqlite_error(request: Request, exc: _SqliteError):
     return JSONResponse({"detail": f"数据库错误：{msg}"}, status_code=500)
 
 
+@app.exception_handler(_SqliteIntegrityError)
+async def sqlite_integrity_error(request: Request, exc: _SqliteIntegrityError):
+    """外键/唯一/非空约束失败 → 400（由调用方检查遗漏时兜底，不再 500）。"""
+    log.warning("数据约束失败：%s %s → %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"detail": "数据引用不存在或不满足约束，请检查所属集合/关联记录"},
+        status_code=400,
+    )
+
+
+@app.exception_handler(OverflowError)
+async def numeric_overflow_error(request: Request, exc: OverflowError):
+    """超大整数绑定 SQLite / 数值溢出 → 422，而不是 500。"""
+    log.warning("数值溢出：%s %s → %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"detail": "数值超出可处理范围，请检查记录编号或数值字段"},
+        status_code=422,
+    )
+
+
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(router)
@@ -202,6 +247,9 @@ app.include_router(sign_router)
 app.include_router(effects_router)
 app.include_router(print_router)
 app.include_router(print_page_router)
+app.include_router(barcode_api.router)
+app.include_router(inventory_api.router)
+app.include_router(search_api.router)
 app.include_router(web_router)
 app.include_router(backup_router)
 app.include_router(cas_key_router)

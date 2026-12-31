@@ -1,6 +1,8 @@
 import { api } from "../../api";
 import type { Component } from "../../api";
 import { sortByName } from "../../sortutil";
+import { COMPONENT_ROLES, YIELD_ROLE, FUNCTION_TAGS, ROLE_HINTS, OUTPUT_ROLES } from "../../roleutil";
+import { ICH_IMPURITY_CLASSES } from "../../standards";
 import { Button, Dialog, SelectField, TextField, useGuardedDialogClose } from "../../ui";
 import { Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -18,6 +20,9 @@ export function ComponentDialog({
   onSaved: () => void;
 }) {
   const [role, setRole] = useState(comp?.role ?? "反应物");
+  const [functions, setFunctions] = useState<string[]>(comp?.function_tags ?? []);
+  const [desired, setDesired] = useState(comp ? comp.is_desired_product === 1 : role === "产物");
+  const [impurityClass, setImpurityClass] = useState(comp?.impurity_class ?? "");
   const [sampleId, setSampleId] = useState(comp?.sample_id ? String(comp.sample_id) : "");
   const [label, setLabel] = useState(comp?.label ?? "");
   const [eq, setEq] = useState(comp?.equivalents != null ? String(comp.equivalents) : "");
@@ -31,6 +36,9 @@ export function ComponentDialog({
   // 打开弹窗时的初始快照：任一字段不同即视为有未保存修改
   const [initial] = useState(() => ({
     role: comp?.role ?? "反应物",
+    functions: (comp?.function_tags ?? []).join(","),
+    desired: comp ? comp.is_desired_product === 1 : false,
+    impurityClass: comp?.impurity_class ?? "",
     sampleId: comp?.sample_id ? String(comp.sample_id) : "",
     label: comp?.label ?? "",
     eq: comp?.equivalents != null ? String(comp.equivalents) : "",
@@ -40,7 +48,9 @@ export function ComponentDialog({
     mw: comp?.mw != null ? String(comp.mw) : "",
   }));
   const dirty =
-    role !== initial.role || sampleId !== initial.sampleId || label !== initial.label ||
+    role !== initial.role || functions.join(",") !== initial.functions ||
+    desired !== initial.desired || impurityClass !== initial.impurityClass ||
+    sampleId !== initial.sampleId || label !== initial.label ||
     eq !== initial.eq || amount !== initial.amount || unit !== initial.unit ||
     actual !== initial.actual || mw !== initial.mw;
   const requestClose = useGuardedDialogClose({ dirty, busy, onClose });
@@ -59,6 +69,9 @@ export function ComponentDialog({
     run(async () => {
       const body = {
         role,
+        functions: role === "收率" ? undefined : functions,
+        is_desired_product: role === "收率" ? undefined : (desired ? 1 : 0),
+        impurity_class: role === "收率" ? undefined : impurityClass,
         sample_id: sampleId ? Number(sampleId) : null,
         label: label.trim(),
         equivalents: num(eq),
@@ -89,14 +102,17 @@ export function ComponentDialog({
     >
       <div className="grid grid-cols-2 gap-3">
         <SelectField
-          label="角色"
+          label="角色（单选）"
           value={role}
-          onChange={setRole}
-          options={["反应物", "试剂", "催化剂", "溶剂", "产物", "收率"].map((r) => ({
+          onChange={(r) => { setRole(r); if ((OUTPUT_ROLES as readonly string[]).includes(r)) setDesired(r === "产物"); else setDesired(false); }}
+          options={[...COMPONENT_ROLES, YIELD_ROLE].map((r) => ({
             value: r,
             label: r,
           }))}
         />
+        <div className="col-span-2 -mt-1 text-[11px] text-faint">
+          {ROLE_HINTS[role] || ""}
+        </div>
         {role === "收率" ? (
           <>
             <TextField label="产物摩尔质量" value={mw} onChange={setMw} type="number"
@@ -136,6 +152,44 @@ export function ComponentDialog({
           <TextField label="单位" value={unit} onChange={setUnit} />
         </div>
         <TextField label="实测 (g)" value={actual} onChange={setActual} type="number" />
+        {(OUTPUT_ROLES as readonly string[]).includes(role) && (
+          <label className="col-span-2 flex items-center gap-2 text-[12px] text-ink">
+            <input type="checkbox" checked={desired}
+                   onChange={(e) => setDesired(e.target.checked)} className="accent-accent" />
+            目标产物（ORD is_desired_product，用于区分副产/中间体）
+          </label>
+        )}
+        {(role === "副产物" || role === "副作用产物") && (
+          <div className="col-span-2">
+            <div className="mb-1 text-[11.5px] text-muted">ICH 杂质类别（可选）</div>
+            <select
+              data-testid="component-impurity-class"
+              value={impurityClass}
+              onChange={(e) => setImpurityClass(e.target.value)}
+              className="h-8 w-full rounded-md border border-line bg-surface px-2 text-[12.5px] outline-none focus:border-accent-line"
+            >
+              <option value="">— 不指定 —</option>
+              {ICH_IMPURITY_CLASSES.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </div>
+        )}
+        <div className="col-span-2">
+          <div className="mb-1 text-[11.5px] text-muted">功能标签（可多选）</div>
+          <div className="flex max-h-36 flex-wrap gap-x-3 gap-y-1.5 overflow-y-auto rounded-lg border border-line bg-canvas px-2.5 py-2">
+            {FUNCTION_TAGS.map((tag) => (
+              <label key={tag} className="flex cursor-pointer items-center gap-1 text-[12px] text-ink">
+                <input
+                  type="checkbox"
+                  checked={functions.includes(tag)}
+                  onChange={() => setFunctions((prev) =>
+                    prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag])}
+                  className="accent-accent"
+                />
+                {tag}
+              </label>
+            ))}
+          </div>
+        </div>
         <ErrorLine err={err} />
           </>
         )}

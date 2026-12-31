@@ -36,15 +36,14 @@ export function ErrorLine({ err }: { err: string | null }) {
 }
 
 export const collOptions = (collections: Collection[], selected?: number | null) => {
-  const opts = [
-    { value: "", label: "（默认集合）" },
-    ...collections.map((c) => ({ value: String(c.id), label: c.name })),
-  ];
+  const opts = collections.map((c) => ({
+    value: String(c.id),
+    label: c.name + (c.is_default ? "（默认）" : ""),
+  }));
   if (selected && !collections.some((c) => c.id === selected)) {
-    opts.push({ value: String(selected), label: `集合 #${selected}` });
+    opts.push({ value: String(selected), label: `反应库 #${selected}` });
   }
   return opts;
 };
 
 // ---------------------------------------------------------------- 药剂
-

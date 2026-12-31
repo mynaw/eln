@@ -1,6 +1,7 @@
-import { api, structureUrl } from "../../api";
+import { api, smilesUrl, structureUrl } from "../../api";
 import type { Component } from "../../api";
 import { Card } from "./Primitives";
+import { BASE_ROLES, roleSortRank } from "../../roleutil";
 import { ImageIcon, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -25,8 +26,8 @@ export function Components({
   onRecalcEquiv: (cid: number) => void;
   onYieldSaved: () => void;
 }) {
-  // 产物始终排在列表下方，收率行最后；其余保持原顺序
-  const roleOrder = (role: string) => (role === "收率" ? 2 : role === "产物" ? 1 : 0);
+  // 产物/中间体/副产物排在列表下方，收率行最后；其余保持原顺序
+  const roleOrder = roleSortRank;
   const sorted = [...items].sort((a, b) => roleOrder(a.role) - roleOrder(b.role) || a.id - b.id);
 
   const [showStructures, setShowStructures] = useState(false);
@@ -97,7 +98,7 @@ export function Components({
 
   // 基准 = 第一条能算摩尔量的反应物/试剂（与后端 stoich.recalc 的选取一致）
   const baseId = (() => {
-    const base = items.find((c) => (c.role === "反应物" || c.role === "试剂") && c.amount != null);
+    const base = items.find((c) => (BASE_ROLES as readonly string[]).includes(c.role) && c.amount != null);
     return base?.id ?? null;
   })();
 
@@ -237,11 +238,12 @@ export function Components({
             <thead>
               <tr className="text-[10.5px] text-faint">
                 <th className="min-w-[38px] whitespace-nowrap pb-1.5 pl-1 pr-1 text-left font-normal">角色</th>
-                <th className="min-w-[62px] whitespace-nowrap pb-1.5 pr-2 text-right font-normal" title="手动摩尔质量优先于关联药剂">摩尔质量</th>
                 <th className="w-[260px] max-w-[260px] pb-1.5 pl-1 text-left font-normal">物质</th>
                 {showStructures && <th className="whitespace-nowrap pb-1.5 text-left font-normal">结构</th>}
-                <th className="min-w-[32px] whitespace-nowrap pb-1.5 text-right font-normal">当量</th>
+                <th className="min-w-[62px] whitespace-nowrap pb-1.5 pr-2 text-right font-normal" title="手动摩尔质量优先于关联药剂">摩尔质量</th>
                 <th className="min-w-[48px] whitespace-nowrap pb-1.5 text-right font-normal">用量</th>
+                <th className="min-w-[44px] whitespace-nowrap pb-1.5 text-right font-normal" title="由用量与摩尔质量换算（mmol）">摩尔量</th>
+                <th className="min-w-[32px] whitespace-nowrap pb-1.5 text-right font-normal">当量</th>
                 <th className="whitespace-nowrap pb-1.5" />
               </tr>
             </thead>
@@ -256,6 +258,8 @@ export function Components({
                       <td className="border-t border-line/60 py-1.5 pl-1 text-[11px] text-muted">
                         <span className="block whitespace-nowrap leading-tight">收率</span>
                       </td>
+                      <td className="border-t border-line/60" />
+                      {showStructures && <td className="border-t border-line/60" />}
                       <td className="whitespace-nowrap border-t border-line/60 py-1 pr-2 text-right">
                         <input
                           disabled={locked}
@@ -280,7 +284,7 @@ export function Components({
                           className="h-7 w-[74px] rounded border border-line bg-surface px-1.5 font-mono text-[11.5px] tabular-nums outline-none focus:border-accent-line disabled:bg-transparent"
                         />
                       </td>
-                      <td colSpan={showStructures ? 3 : 2}
+                      <td colSpan={2}
                         className="border-t border-line/60 py-1.5 pl-2 pr-1 text-[12px] tabular-nums"
                         title={res?.note ?? "以当量=1 的反应物为基准自动计算"}>
                         {res?.pct != null ? (
@@ -306,8 +310,85 @@ export function Components({
                 return (
                   <tr key={c.id} className="group">
                     <td className="border-t border-line/60 py-1.5 pl-1 text-[11px] text-muted">
-                      <span className="block whitespace-nowrap leading-tight" title={c.role}>{c.role}</span>
+                      <span className="block whitespace-nowrap leading-tight"
+                            title={c.casreact_code ? `${c.role} · CASREACT ${c.casreact_code}` : c.role}>
+                            {c.role}
+                          </span>
                     </td>
+                    <td className="w-[260px] max-w-[260px] border-t border-line/60 py-1.5 pl-1 pr-2">
+                      {!c.s_name && c.label_is_smiles ? (
+                        <div title={c.label || ""}>
+                          <img
+                            src={smilesUrl(c.label ?? "", 260, 120)}
+                            alt="由反应式生成的结构"
+                            loading="lazy"
+                            className="h-14 w-[126px] object-contain"
+                            data-testid="component-smiles-structure"
+                          />
+                          <div className="mt-0.5 text-[10px] leading-tight text-faint">
+                            {c.ref_code ? `${c.ref_code} · ` : ""}来自反应式 · {c.mw != null ? `MW ${c.mw}` : (c.label ?? "").slice(0, 18)}
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div
+                            className="line-clamp-2 break-all text-[12.5px] leading-snug"
+                            title={c.s_name || c.label || ""}
+                          >
+                            {c.s_name || c.label || "（未关联药剂）"}
+                          </div>
+                          <div className="mt-0.5 line-clamp-1 break-all font-mono text-[10px] leading-tight text-faint"
+                            title={[c.s_code, c.s_formula].filter(Boolean).join(" · ")}>
+                            {[c.s_code, c.s_formula].filter(Boolean).join(" · ")}
+                          </div>
+                        </>
+                      )}
+                      {(c.impurity_class || c.casreact_code === "PRO" && c.is_desired_product === 1) && (
+                        <div className="mt-0.5 flex flex-wrap gap-1">
+                          {c.impurity_class && (
+                            <span className="rounded bg-amber-50 px-1 py-0.5 text-[9.5px] leading-none text-amber-800 ring-1 ring-amber-200">
+                              {c.impurity_class}
+                            </span>
+                          )}
+                          {c.is_desired_product === 1 && (
+                            <span className="rounded bg-emerald-50 px-1 py-0.5 text-[9.5px] leading-none text-emerald-800 ring-1 ring-emerald-200">
+                              目标产物
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {!!c.function_tags?.length && (
+                        <div className="mt-0.5 flex flex-wrap gap-1">
+                          {c.function_tags.map((tag) => (
+                            <span key={tag}
+                              className="rounded bg-accent-soft px-1 py-0.5 text-[9.5px] leading-none text-accent ring-1 ring-accent-line">
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    {showStructures && (
+                      <td className="border-t border-line/60 py-1">
+                        {c.sample_id && c.has_mol ? (
+                          <img
+                            src={structureUrl(c.sample_id, 220, 160)}
+                            alt=""
+                            loading="lazy"
+                            className="h-12 w-16 object-contain"
+                          />
+                        ) : !c.s_name && c.label_is_smiles ? (
+                          <img
+                            src={smilesUrl(c.label ?? "", 220, 160)}
+                            alt=""
+                            loading="lazy"
+                            className="h-12 w-16 object-contain"
+                          />
+                        ) : (
+                          <span className="text-[10.5px] text-faint">—</span>
+                        )}
+                      </td>
+                    )}
                     <td className="whitespace-nowrap border-t border-line/60 py-1 pr-2 text-right">
                       {editTarget?.cid === c.id && editTarget.field === "mw" && !locked ? (
                         <input
@@ -336,63 +417,6 @@ export function Components({
                                  (c.s_mw != null ? `库中药剂 ${c.s_mw}，点击可改` : "点击输入摩尔质量")}
                         >
                           {effMw != null ? effMw : <span className="text-faint">—</span>}
-                        </button>
-                      )}
-                    </td>
-                    <td className="w-[260px] max-w-[260px] border-t border-line/60 py-1.5 pl-1 pr-2">
-                      <div
-                        className="line-clamp-2 break-all text-[12.5px] leading-snug"
-                        title={c.s_name || c.label || ""}
-                      >
-                        {c.s_name || c.label || "（未关联药剂）"}
-                      </div>
-                      <div className="mt-0.5 line-clamp-1 break-all font-mono text-[10px] leading-tight text-faint"
-                        title={[c.s_code, c.s_formula].filter(Boolean).join(" · ")}>
-                        {[c.s_code, c.s_formula].filter(Boolean).join(" · ")}
-                      </div>
-                    </td>
-                    {showStructures && (
-                      <td className="border-t border-line/60 py-1">
-                        {c.sample_id && c.has_mol ? (
-                          <img
-                            src={structureUrl(c.sample_id, 220, 160)}
-                            alt=""
-                            loading="lazy"
-                            className="h-12 w-16 object-contain"
-                          />
-                        ) : (
-                          <span className="text-[10.5px] text-faint">—</span>
-                        )}
-                      </td>
-                    )}
-                    <td className="whitespace-nowrap border-t border-line/60 py-1 text-right tabular-nums">
-                      {editTarget?.cid === c.id && editTarget.field === "equiv" && !locked ? (
-                        <input
-                          autoFocus
-                          value={editDraft}
-                          onChange={(e) => setEditDraft(e.target.value)}
-                          onBlur={() => void commitEdit(c)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") void commitEdit(c);
-                            if (e.key === "Escape") cancelEdit();
-                          }}
-                          className="h-7 w-[52px] rounded border border-accent-line bg-surface px-1 text-right font-mono text-[11px] tabular-nums outline-none"
-                          placeholder="当量"
-                          title="改当量后自动重算本行用量"
-                        />
-                      ) : (
-                        <button
-                          onClick={() => !locked && startEdit(c, "equiv")}
-                          disabled={locked}
-                          className={
-                            "w-full text-right font-mono tabular-nums " +
-                            (locked ? "cursor-default" : "hover:text-accent") +
-                            (c.equivalents != null ? " text-ink" : " text-faint")
-                          }
-                          title={locked ? (c.equivalents != null ? String(c.equivalents) : "—") :
-                                 (c.equivalents != null ? "点击可改当量" : "点击输入当量")}
-                        >
-                          {c.equivalents != null ? c.equivalents : <span className="text-faint">—</span>}
                         </button>
                       )}
                     </td>
@@ -427,13 +451,47 @@ export function Components({
                         </button>
                       )}
                     </td>
+                    <td className="whitespace-nowrap border-t border-line/60 py-1 text-right tabular-nums text-muted">
+                      {c.mmol != null ? c.mmol.toFixed(2) : <span className="text-faint">—</span>}
+                    </td>
+                    <td className="whitespace-nowrap border-t border-line/60 py-1 text-right tabular-nums">
+                      {editTarget?.cid === c.id && editTarget.field === "equiv" && !locked ? (
+                        <input
+                          autoFocus
+                          value={editDraft}
+                          onChange={(e) => setEditDraft(e.target.value)}
+                          onBlur={() => void commitEdit(c)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void commitEdit(c);
+                            if (e.key === "Escape") cancelEdit();
+                          }}
+                          className="h-7 w-[52px] rounded border border-accent-line bg-surface px-1 text-right font-mono text-[11px] tabular-nums outline-none"
+                          placeholder="当量"
+                          title="改当量后自动重算本行用量"
+                        />
+                      ) : (
+                        <button
+                          onClick={() => !locked && startEdit(c, "equiv")}
+                          disabled={locked}
+                          className={
+                            "w-full text-right font-mono tabular-nums " +
+                            (locked ? "cursor-default" : "hover:text-accent") +
+                            (c.equivalents != null ? " text-ink" : " text-faint")
+                          }
+                          title={locked ? (c.equivalents != null ? String(c.equivalents) : "—") :
+                                 (c.equivalents != null ? "点击可改当量" : "点击输入当量")}
+                        >
+                          {c.equivalents != null ? c.equivalents : <span className="text-faint">—</span>}
+                        </button>
+                      )}
+                    </td>
                     <td className="border-t border-line/60 py-1.5 pr-1 text-right">
                       {!locked && (
-                        <span className="flex justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                        <span className="flex justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
                           {c.sample_id ? (
                             <button
                               onClick={() => onRecalc(c.id)}
-                              className="rounded p-1 text-faint hover:bg-canvas hover:text-accent"
+                              className="rounded p-0.5 text-faint hover:bg-canvas hover:text-accent"
                               title="以此为基准重算其他行用量"
                             >
                               <RefreshCw size={11} />
@@ -441,14 +499,14 @@ export function Components({
                           ) : null}
                           <button
                             onClick={() => onEdit(c)}
-                            className="rounded p-1 text-faint hover:bg-canvas hover:text-ink"
+                            className="rounded p-0.5 text-faint hover:bg-canvas hover:text-ink"
                             title="编辑（含实测值）"
                           >
                             <Pencil size={11} />
                           </button>
                           <button
                             onClick={() => onDelete(c.id)}
-                            className="rounded p-1 text-faint hover:bg-red-50 hover:text-red-600"
+                            className="rounded p-0.5 text-faint hover:bg-red-50 hover:text-red-600"
                             title="删除"
                           >
                             <Trash2 size={11} />

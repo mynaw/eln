@@ -334,6 +334,13 @@ def usage_mb(uid: str) -> float:
         for dirpath, _dirnames, filenames in os.walk(exports):
             for fn in filenames:
                 add(os.path.join(dirpath, fn))
+    # 账户模式「整库备份落盘」产物也计入占用（new 版本按 users/<uid> 分目录）。
+    backups = (Path(os.environ.get("ELN_BACKUP_DOWNLOAD_DIR")
+                    or (DATA_DIR.parent / "Downloads")) / "users" / uid)
+    if backups.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(backups):
+            for fn in filenames:
+                add(os.path.join(dirpath, fn))
     # attachments 按目录实际占用计：含已删登记但尚未清理的孤儿文件。
     # 只有真正清理孤儿文件（或删除文件）后，配额才会下降。
     attach = base / "attachments"
@@ -614,29 +621,52 @@ def update_user(uid: str, *, name: str | None = None, password: str | None = Non
 
 # ---------------------------------------------------------------- 登录
 
-def verify(name: str, password: str) -> dict | None:
+def _verify_with_credential(name: str, password: str) -> tuple[dict | None, tuple[str, str] | None]:
+    """校验口令，同时返回本次用于校验的 (hash, salt) 快照。
+
+    hash/salt 只用于 login_ex 在发会话前复核账号是否刚被改密/重置，绝不外传。
+    """
     target = (name or "").strip().lower()
     for u in _load()["users"]:
         if u.get("name", "").lower() == target:
             if secrets.compare_digest(u.get("hash", ""), _hash(password or "", u.get("salt", ""))):
-                return _public(u)
-            return None
+                return _public(u), (u.get("hash", ""), u.get("salt", ""))
+            return None, None
     # 用户不存在也做一次等价 PBKDF2，避免靠响应耗时枚举已注册用户名
     _hash(password or "", "eln2-dummy-salt")
-    return None
+    return None, None
 
 
-@locked
+def verify(name: str, password: str) -> dict | None:
+    return _verify_with_credential(name, password)[0]
+
+
 def login_ex(name: str, password: str) -> tuple[str | None, dict | None]:
-    """登录并返回 (token, 用户公开信息)；只做一次 PBKDF2 校验。"""
-    user = verify(name, password)
+    """登录并返回 (token, 用户公开信息)；只做一次 PBKDF2 校验。
+
+    不能在全局账户锁内做 PBKDF2：登录接口未认证，锁会被随机用户名请求占满，
+    所有已登录请求的 session_user/_load 都跟着排队（2026-12-30 审查）。
+    verify 内部只在校内读档案时短暂持锁，哈希计算在锁外；会话写入再短暂持锁。
+    """
+    user, credential = _verify_with_credential(name, password)
     if not user:
         return None, None
-    # 老账户（迁移前建的）没有找回副本：登录时补写，之后就能本机找回。
-    if user.get("role") == ROLE_ADMIN and not (RECOVERY_DIR / f"{user['id']}.txt").is_file():
-        _write_recover(user["id"], password)
     token = secrets.token_urlsafe(24)
     with _AUTH_LOCK:
+        # 关键：PBKDF2 在锁外完成，但发会话前必须在锁内确认口令没有被并发重置。
+        # 否则「旧口令校验通过 → 管理员改密并踢会话 → 本次登录写入新会话」会让
+        # 旧口令在重置后仍拿到有效 token（2026-12-30 复审 R1）。
+        fresh = next((u for u in _load_unlocked()["users"]
+                      if u.get("id") == user["id"]), None)
+        if fresh is None or (fresh.get("hash", ""), fresh.get("salt", "")) != credential:
+            return None, None
+        # 老账户（迁移前建的）没有找回副本：登录时补写，之后就能本机找回。
+        # 在锁内复核后再写，避免用已被重置的旧口令覆盖找回副本。
+        if fresh.get("role") == ROLE_ADMIN and not (RECOVERY_DIR / f"{fresh['id']}.txt").is_file():
+            try:
+                _write_recover(fresh["id"], password)
+            except OSError:
+                _log.exception("登录时补写管理员找回副本失败 uid=%s", fresh["id"])
         _sessions[token] = {"uid": user["id"], "exp": time.time() + SESSION_DAYS * 86400}
         _save_sessions()
     return token, user

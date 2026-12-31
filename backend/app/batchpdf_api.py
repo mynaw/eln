@@ -19,10 +19,10 @@ from datetime import datetime
 from typing import Callable
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .api import get_conn
-from .export_api import exports_dir
+from .export_api import enforce_export_quota, exports_dir
 from .service import open_store, src_import
 
 router = APIRouter(prefix="/api/batchpdf")
@@ -42,7 +42,7 @@ def notify(event: str, payload: dict) -> None:
 class BatchIn(BaseModel):
     kind: str = "reaction"          # sample / reaction
     collection_id: int | None = None
-    ids: list[int] | None = None    # 指定 ID（优先于集合）
+    ids: list[int] | None = Field(default=None, max_length=50)  # 指定 ID（优先于集合）
     title: str = "实验记录汇编"
 
 
@@ -51,15 +51,17 @@ def _targets(kind: str, collection_id: int | None, ids: list[int] | None,
     table = "samples" if kind == "sample" else "reactions"
     # samples 用 name，reactions 用 title —— 统一别名成 title
     col = "name" if kind == "sample" else "title"
-    if ids:
+    if ids is not None:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return []
         marks = ",".join("?" for _ in ids)
         rows = conn.execute(
             f"SELECT id, {col} AS title, code FROM {table} WHERE id IN ({marks})",
             ids).fetchall()
         order = {v: i for i, v in enumerate(ids)}
         return sorted((dict(r) for r in rows), key=lambda r: order.get(r["id"], 999))
-    if kind == "sample" or collection_id is None:
-        # 药剂是全局库，批量 PDF 不按集合过滤；只有反应按集合过滤
+    if collection_id is None:
         rows = conn.execute(f"SELECT id, {col} AS title, code FROM {table} ORDER BY id").fetchall()
     else:
         rows = conn.execute(
@@ -114,8 +116,13 @@ def _cover(entries: list[dict], title: str) -> bytes:
 def build_batch(p: BatchIn, conn=Depends(get_conn)):
     if p.kind not in ("sample", "reaction"):
         raise HTTPException(400, "kind 只能是 sample / reaction")
-    # ids 与 collection_id 都未提供表示「全部」（药剂本来就是全局库；反应为全部反应）。
-    # /api/batchpdf 的空范围是合法的，由 _targets() 按全库查询。
+    # ids 与 collection_id 都未提供表示「全部」，由 _targets() 按全库查询。
+    # 指定库时校验库类型与 kind 一致（两类库 id 空间重叠，防跨类错取）。
+    if p.collection_id is not None:
+        crow = conn.execute("SELECT kind FROM collections WHERE id=?",
+                            (p.collection_id,)).fetchone()
+        if crow is None or crow["kind"] != p.kind:
+            raise HTTPException(400, "所选库不存在或与记录类型不匹配")
     entries = _targets(p.kind, p.collection_id, p.ids, conn)
     if not entries:
         raise HTTPException(400, "没有符合条件的记录")
@@ -159,13 +166,16 @@ def build_batch(p: BatchIn, conn=Depends(get_conn)):
         with open(out, "wb") as f:
             writer.write(f)
 
+        enforce_export_quota(out)
         notify("on_build", {"path": str(out), "kind": p.kind,
                             "ids": [e["id"] for e in ok_entries], "count": len(ok_entries)})
         return {"ok": True, "filename": out.name, "path": str(out),
                 "size": out.stat().st_size, "count": len(ok_entries)}
     except HTTPException:
-        shutil.rmtree(tmpdir, ignore_errors=True)
         raise
     except Exception as exc:                       # noqa: BLE001
-        shutil.rmtree(tmpdir, ignore_errors=True)
         raise HTTPException(500, f"批量导出失败：{exc}")
+    finally:
+        # 成功、失败、HTTPException 都要清掉打包用的临时 PDF 目录；
+        # 之前成功路径直接 return，未删除 tmpdir（每次批量导出都漏一份）。
+        shutil.rmtree(tmpdir, ignore_errors=True)

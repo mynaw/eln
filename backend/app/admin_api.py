@@ -151,6 +151,9 @@ def set_auth_mode(p: AuthModeIn, request: Request) -> dict:
             400, "账户模式已被环境变量 ELN_AUTH 固定，请先去掉环境变量再从这里切换")
 
     if p.enabled:
+        # 账户模式已经开启时，任何变更都必须由管理员发起（含重复提交 enabled=true）。
+        if auth_on():
+            _require_admin(request)
         if auth.admin_record() is None:
             if not (p.name and p.password):
                 raise HTTPException(400, "开启账户模式需要先创建管理员：填名称与密码")
@@ -160,7 +163,7 @@ def set_auth_mode(p: AuthModeIn, request: Request) -> dict:
                 raise HTTPException(400, str(exc))
             return {"ok": True, "enabled": True, "admin": user}
         auth.enable_auth("", "")
-        return {"ok": True, "enabled": True, "admin": auth.admin_record()}
+        return {"ok": True, "enabled": True}
 
     # 关闭：必须是已登录的管理员
     _require_admin(request)

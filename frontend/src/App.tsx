@@ -14,6 +14,8 @@ import {
   EditReactionDialog,
   EditSampleDialog,
 } from "./components/EditDialogs";
+import { CollectionLockDialog } from "./components/dialogs/CollectionLockDialog";
+import { CollectionDeleteDialog } from "./components/dialogs/CollectionDeleteDialog";
 
 export type Tab = "samples" | "reactions";
 export type Selection = { kind: "sample" | "reaction"; id: number } | null;
@@ -61,8 +63,14 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [collDialog, setCollDialog] = useState<
-    { mode: "create" | "rename"; target?: Collection; parentId?: number | null } | null
+    { mode: "create" | "rename"; target?: Collection; parentId?: number | null;
+      kind?: "sample" | "reaction" } | null
   >(null);
+  const [lockDialog, setLockDialog] = useState<
+    { target: Collection; mode: "lock" | "unlock" | "sign" } | null
+  >(null);
+  const [deleteDialog, setDeleteDialog] = useState<Collection | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const bump = () => setVersion((v) => v + 1);
   // 全局刷新：重载数据 + 强制所有 SVG 图片跳过缓存重新拉取。
@@ -123,10 +131,10 @@ export default function App() {
     const ac = new AbortController();
     setLoading(true);
     setError(null);
-    // 药剂是全局库（参考 22_ELN）：恒取全库，不随集合选择过滤，
-    // 任何集合下的反应都能调用同一份药剂；只有反应按当前集合过滤。
+    // 药剂库与反应库同级互不隶属：药剂按当前药剂库筛选，反应按当前反应库筛选；
+    // 反应组成选药走 /api/samples?collection=all，可跨所有药剂库选择。
     Promise.all([
-      api.samples("all", q, ac.signal, tagFilter),
+      api.samples(coll, q, ac.signal, tagFilter),
       api.reactions(coll, q, ac.signal, tagFilter),
     ])
       .then(([s, r]) => {
@@ -189,7 +197,12 @@ export default function App() {
   const kind: "sample" | "reaction" = tab === "samples" ? "sample" : "reaction";
 
   useEffect(() => {
-    if (list.length === 0) return; // 列表为空时保留深链接选中的记录
+    if (list.length === 0) {
+      // 深链接/新建跳转目标还没进入列表时保留选中；其余空列表（切到空库、
+      // 筛选无结果、记录被移出当前库）清掉详情，避免继续显示不属于当前列表的记录。
+      if (!navSel) setSel(null);
+      return;
+    }
     setSel((prev) => {
       const sameKind = prev?.kind === kind;
       const stillThere = sameKind && list.some((x) => x.id === prev.id);
@@ -208,8 +221,8 @@ export default function App() {
   }, [kind, list, navSel]);
 
   const totals = useMemo(
-    () => ({ samples: samples.length, reactions: reactions.length }),
-    [samples.length, reactions.length],
+    () => ({ samples: health?.samples ?? 0, reactions: health?.reactions ?? 0 }),
+    [health?.samples, health?.reactions],
   );
 
   useEffect(() => {
@@ -267,7 +280,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const defaultCollection = coll !== "all" && coll !== "orphan" ? Number(coll) : null;
+  const sampleLibs = collections.filter((c) => c.kind === "sample");
+  const reactionLibs = collections.filter((c) => c.kind === "reaction");
+  const sampleDefaultId = sampleLibs.find((c) => c.is_default)?.id ?? null;
+  const reactionDefaultId = reactionLibs.find((c) => c.is_default)?.id ?? null;
+  const currentLibId = (() => {
+    if (coll === "all" || coll === "orphan") return null;
+    const c = collections.find((x) => String(x.id) === coll);
+    return c && ((tab === "samples" && c.kind === "sample")
+      || (tab === "reactions" && c.kind === "reaction")) ? c.id : null;
+  })();
 
   const onCreated = (newKind: "sample" | "reaction", id?: number) => {
     setCreating(null);
@@ -281,15 +303,20 @@ export default function App() {
     }
   };
 
-  const deleteCollection = async (c: Collection) => {
-    if (!window.confirm(`删除集合「${c.name}」？里面的记录会移到默认集合，不会被删。`)) return;
-    try {
-      await api.deleteCollection(c.id);
-      if (coll === String(c.id)) setColl("all");
-      bump();
-    } catch (e) {
-      window.alert(e instanceof Error ? e.message : String(e));
-    }
+  const deleteCollection = (c: Collection) => {
+    // [原删除流程已注释 2026-12-30：改为登录密码二次确认弹窗]
+    // if (!window.confirm(
+    //   `删除${c.kind === "sample" ? "药剂库" : "反应库"}「${c.name}」？里面的${
+    //     c.kind === "sample" ? "药剂" : "反应"}会移到默认库，不会被删。`
+    // )) return;
+    // try {
+    //   await api.deleteCollection(c.id);
+    //   if (coll === String(c.id)) setColl("all");
+    //   bump();
+    // } catch (e) {
+    //   window.alert(e instanceof Error ? e.message : String(e));
+    // }
+    setDeleteDialog(c);
   };
 
   if (!auth) {
@@ -410,23 +437,55 @@ export default function App() {
           </div>
         </div>
       </header>
+      {notice && (
+        <div data-testid="collection-lock-notice" className="flex items-center gap-2 border-b border-line bg-accent-soft px-4 py-1.5 text-[11.5px] text-accent">
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)} className="ml-auto text-[11px] hover:underline">关闭</button>
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1">
         <Sidebar
           items={collections}
           active={coll}
-          onSelect={(next) => { setNavSel(null); setColl(next); }}
+          tab={tab}
+          onSelect={(next, kind) => {
+            // 标签目录按库类型分开：从反应库切到药剂库时若继续带着「成功」等
+            // 反应标签，会把药剂列表过滤成 0 条（2026-12-30 审查）。
+            if (kind && (kind === "sample") !== (tab === "samples")) {
+              setTagFilter([]);
+              setResults(null);
+              setSearchError(null);
+            }
+            setNavSel(null);
+            setColl(next);
+            if (kind) setTab(kind === "sample" ? "samples" : "reactions");
+          }}
           orphan={orphan}
           totals={{ samples: health?.samples ?? 0, reactions: health?.reactions ?? 0 }}
-          onCreate={() => setCollDialog({ mode: "create", parentId: defaultCollection })}
+          // [子库功能已注释] 原：onCreate={(kind, parentId) => setCollDialog({ mode: "create", kind, parentId: parentId ?? null })}
+          onCreate={(kind) => setCollDialog({ mode: "create", kind, parentId: null })}
           onRename={(c) => setCollDialog({ mode: "rename", target: c })}
           onDelete={deleteCollection}
+          onLock={(c, mode) => setLockDialog({ target: c, mode })}
           onCalendar={() => setCalendarOpen(true)}
+          onBackup={async () => {
+            try {
+              const r = await api.backupToDisk();
+              setNotice(
+                `已备份到 ${r.path}（${(r.size / 1048576).toFixed(2)} MB，含 ${r.attachments} 个附件）；`
+                + "如需可一键恢复的备份，请用「设置 → 备份」。",
+              );
+            } catch (e) {
+              setNotice("备份失败：" + (e instanceof Error ? e.message : String(e)));
+            }
+          }}
         />
         <ListPane
           tab={tab}
           onTab={(next) => {
             setTab(next);
+            if (coll !== "all" && coll !== "orphan") setColl("all");
             setNavSel(null);
             clearFilters();
           }}
@@ -443,6 +502,7 @@ export default function App() {
           searching={searching}
           onRetrySearch={() => setSearchNonce((n) => n + 1)}
           collection={coll}
+          sampleLibs={sampleLibs}
           tagFilter={tagFilter}
           onTagFilter={(tags) => { setNavSel(null); setTagFilter(tags); }}
           tagOptions={tagOptions}
@@ -452,7 +512,8 @@ export default function App() {
         />
         <DetailPane
           sel={sel}
-          collections={collections}
+          collections={reactionLibs}
+          sampleLibs={sampleLibs}
           version={version}
           onChanged={bump}
           onBack={() => {
@@ -465,14 +526,16 @@ export default function App() {
 
       {creating === "sample" && (
         <EditSampleDialog
+          collections={sampleLibs}
+          defaultCollection={currentLibId ?? sampleDefaultId}
           onClose={() => setCreating(null)}
           onSaved={(id) => onCreated("sample", id)}
         />
       )}
       {creating === "reaction" && (
         <EditReactionDialog
-          collections={collections}
-          defaultCollection={defaultCollection}
+          collections={reactionLibs}
+          defaultCollection={currentLibId ?? reactionDefaultId}
           onClose={() => setCreating(null)}
           onSaved={(id) => onCreated("reaction", id)}
         />
@@ -505,10 +568,36 @@ export default function App() {
           mode={collDialog.mode}
           target={collDialog.target}
           parentId={collDialog.parentId}
+          kind={collDialog.kind ?? "reaction"}
           onClose={() => setCollDialog(null)}
           onSaved={() => {
             setCollDialog(null);
             bump();
+          }}
+        />
+      )}
+      {lockDialog && (
+        <CollectionLockDialog
+          collection={lockDialog.target}
+          mode={lockDialog.mode}
+          onClose={() => setLockDialog(null)}
+          onDone={(message) => {
+            setLockDialog(null);
+            setNotice(message);
+            refreshAll();
+          }}
+        />
+      )}
+      {deleteDialog && (
+        <CollectionDeleteDialog
+          collection={deleteDialog}
+          auth={auth}
+          onClose={() => setDeleteDialog(null)}
+          onDone={(message) => {
+            setDeleteDialog(null);
+            if (coll === String(deleteDialog.id)) setColl("all");
+            setNotice(message);
+            refreshAll();
           }}
         />
       )}

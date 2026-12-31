@@ -1,5 +1,5 @@
-// 药剂全局库：切换集合时药剂列表恒显示全部，反应按集合过滤
-// 数量与集合动态取自 API，不硬编码旧种子库数字
+// 双库计数与联动：全部视图计数与 API 一致；选中药剂库后药剂按库过滤，
+// 切到反应 tab 自动复位到全部反应；提示文案不再宣称「药剂全局库」。
 import { chromium } from "playwright";
 
 const BASE = process.env.BASE || "http://127.0.0.1:8775";
@@ -11,9 +11,7 @@ const step = async (n, f) => {
 
 const b = await chromium.launch({ channel: "msedge", headless: true });
 const p = await (await b.newContext({ viewport: { width: 1400, height: 940 } })).newPage();
-p.on("dialog", (d) => d.accept());
 
-// 数药剂 tab 标题上的条数
 const sampleCount = async () => {
   const t = await p.locator("button", { hasText: "药剂" }).first().innerText();
   return Number(t.match(/(\d+)/)?.[1] ?? 0);
@@ -25,53 +23,51 @@ const reactionCount = async () => {
 
 try {
   const samples = await (await p.request.get(`${BASE}/api/samples`)).json();
+  const reactions = await (await p.request.get(`${BASE}/api/reactions`)).json();
   const colls = (await (await p.request.get(`${BASE}/api/collections`)).json()).items || [];
   const totalSamples = samples.length;
-  const second = colls.length > 1 ? colls[1] : null;
-  const keyword = samples.find((x) => /[\u4e00-\u9fa5]/.test(x.name || ""))?.name
-    || samples[0]?.name || "";
+  const totalReactions = reactions.length;
+  const sampleLib = colls.find((c) => c.kind === "sample" && !c.is_default && c.samples > 0);
 
-  await step(`全部反应下药剂显示全库(${totalSamples})`, async () => {
+  await step(`全部视图下药剂(${totalSamples})与反应(${totalReactions})计数一致`, async () => {
     await p.goto(BASE, { waitUntil: "networkidle" });
-    await p.waitForSelector('[data-testid="sidebar-all"]', { timeout: 20000 });
+    await p.waitForSelector('[data-testid="sidebar-all-samples"]', { timeout: 20000 });
     await p.waitForTimeout(500);
-    const n = await sampleCount();
-    if (n !== totalSamples) throw new Error(`期望 ${totalSamples} 条药剂，实际 ${n}`);
+    const sn = await sampleCount();
+    if (sn !== totalSamples) throw new Error(`期望 ${totalSamples} 条药剂，实际 ${sn}`);
+    const rn = await reactionCount();
+    if (rn !== totalReactions) throw new Error(`期望 ${totalReactions} 条反应，实际 ${rn}`);
   });
 
-  await step("药剂 tab 有全局库说明", async () => {
-    const t = await p.locator("text=药剂为全局库").count();
-    if (!t) throw new Error("没看到全局库说明");
+  await step("列表显示双库独立管理提示（无旧全局库说明）", async () => {
+    const t = await p.locator("body").innerText();
+    if (!t.includes("药剂库与反应库独立管理")) throw new Error("没看到双库说明");
+    if (t.includes("药剂为全局库")) throw new Error("仍显示旧全局库文案");
   });
 
-  await step(
-    second
-      ? `切到「${second.name}」药剂仍是全库(${totalSamples})，反应按集合过滤(${second.reactions})`
-      : "当前仅一个集合，全部反应下药剂与反应计数与 API 一致",
-    async () => {
-      if (second) {
-        await p.getByRole("button", { name: new RegExp(second.name) }).first().click();
-        await p.waitForTimeout(700);
-      }
+  if (sampleLib) {
+    const keyword = (await (await p.request.get(
+      `${BASE}/api/samples?collection=${sampleLib.id}`)).json())[0]?.name || "";
+    await step(`选中药剂库「${sampleLib.name}」后药剂按库过滤(${sampleLib.samples})，切反应 tab 复位全库`, async () => {
+      await p.locator('aside [role="button"]').filter({ hasText: sampleLib.name }).first().click();
+      await p.waitForTimeout(700);
       const sn = await sampleCount();
-      if (sn !== totalSamples) throw new Error(`药剂应仍为 ${totalSamples}，实际 ${sn}`);
+      if (sn !== sampleLib.samples) throw new Error(`药剂应为 ${sampleLib.samples}，实际 ${sn}`);
       await p.getByRole("button", { name: /^反应/ }).first().click();
-      await p.waitForTimeout(400);
-      const expected = second ? second.reactions : (await (await p.request.get(`${BASE}/api/reactions`)).json()).length;
+      await p.waitForTimeout(500);
       const rn = await reactionCount();
-      if (rn !== expected) throw new Error(`反应应为 ${expected}，实际 ${rn}`);
-    },
-  );
-
-  await step(`文本检索「${keyword}」仍能命中全局库药剂`, async () => {
-    await p.getByRole("button", { name: /^药剂/ }).first().click();
-    await p.waitForTimeout(300);
-    const box = p.locator("input[placeholder]").first();
-    await box.fill(keyword);
-    await p.waitForTimeout(700);
-    const hit = await p.getByText(keyword, { exact: true }).count();
-    if (!hit) throw new Error("搜不到药剂 " + keyword);
-  });
+      if (rn !== totalReactions) throw new Error(`切 tab 后反应应为 ${totalReactions}，实际 ${rn}`);
+    });
+    if (keyword) {
+      await step(`文本检索「${keyword}」命中药剂`, async () => {
+        await p.getByRole("button", { name: /^药剂/ }).first().click();
+        await p.waitForTimeout(300);
+        await p.locator("input[placeholder]").first().fill(keyword);
+        await p.waitForTimeout(700);
+        if (!(await p.getByText(keyword, { exact: true }).count())) throw new Error("搜不到药剂 " + keyword);
+      });
+    }
+  }
 } finally {
   await b.close();
 }

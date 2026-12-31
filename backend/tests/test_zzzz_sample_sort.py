@@ -11,6 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 if not os.environ.get("ELN_DB"):
     TMP = Path(tempfile.mkdtemp(prefix="eln2-sort-"))
+    from _eln_tmp import track_temp as _track_temp
+    _track_temp(TMP)
     os.environ["ELN_DATA"] = str(TMP / "data")
     os.environ["ELN_DB"] = str(TMP / "data" / "eln.db")
     os.environ["ELN_AUTH"] = "0"

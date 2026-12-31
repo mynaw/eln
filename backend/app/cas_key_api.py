@@ -169,10 +169,12 @@ def _write_enc(cfg: dict) -> Path:
 
 
 @router.get("/status")
-def cas_key_status() -> dict:
-    """返回当前 key 的掩码与格式说明（不泄露明文）。"""
+def cas_key_status(request: Request) -> dict:
+    """返回当前 key 的配置状态；掩码只给本机或管理员，不向匿名 LAN 暴露。"""
     k = _effective_key()
-    return {"ok": True, "masked": _mask(k), "configured": bool(k),
+    user = auth.session_user(request.cookies.get(auth.COOKIE)) if auth_on() else None
+    show_mask = is_local_request(request) or bool(auth_on() and auth.is_admin(user))
+    return {"ok": True, "masked": _mask(k) if show_mask else "", "configured": bool(k),
             "format_hint": FORMAT_HINT,
             "env_override": bool(os.environ.get("CAS_API_KEY", "").strip())}
 

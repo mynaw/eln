@@ -20,7 +20,7 @@ if not exist "ketcher\dist\index.html" (
 )
 
 echo [2/2] Starting ELN 2.0
-set "PYW=<PYTHON>\pythonw.exe"
+set "PYW=C:\Users\super\miniconda3\pythonw.exe"
 if not exist "%PYW%" for %%I in (pythonw.exe) do set "PYW=%%~$PATH:I"
 if not exist "%PYW%" set "PYW=python.exe"
 start "" "%PYW%" "%~dp0backend\shell.py" %*

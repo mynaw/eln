@@ -521,6 +521,7 @@ try {
     await main().getByRole("button", { name: "编辑", exact: true }).first().click();
     const dlg = topDialog();
     await dlg.waitFor({ state: "visible", timeout: 5000 });
+    await dlg.locator('[data-testid="reaction-tab-procedure"]').click();
     const area = dlg.getByLabel("操作摘要");
     await area.waitFor({ timeout: 5000 });
     const val = await area.inputValue();
@@ -530,14 +531,12 @@ try {
     assert(lastDialog === null, `未修改时 Esc 不应弹确认：${JSON.stringify(lastDialog)}`);
   });
 
-  await step("样本详情不展示 collection_path；反应详情仍展示", async () => {
+  await step("样本与反应详情均显示所属库路径（双库同级独立）", async () => {
     await openSample1();
     assert((await h1().innerText()).includes("底物A"), "样本 h1 未显示");
-    await main().getByText("不应显示的路径XYZ").waitFor({ state: "detached", timeout: 1000 }).catch(() => { /* 若从未渲染，ok */ });
-    assert((await page.getByText("不应显示的路径XYZ").count()) === 0, "样本详情仍显示了 collection_path");
-    assert((await page.getByText("底物A").count()) > 0, "样本详情内容未渲染");
+    assert((await page.getByText("不应显示的路径XYZ").count()) > 0, "样本详情应显示所属药剂库路径");
     await openReaction17();
-    assert((await page.getByText("项目A").count()) > 0, "反应详情仍应显示 collection_path（项目A）");
+    assert((await page.getByText("项目A").count()) > 0, "反应详情应显示所属反应库路径（项目A）");
   });
 
   await step("版本历史：before_restore 标签/只读、附件数、重复 key 不报警", async () => {
@@ -880,15 +879,15 @@ try {
     const note = page.locator('[data-testid="eln-scope-note"]');
     await scope.waitFor({ timeout: 5000 });
     await scope.selectOption("1");
-    await poll(async () => (await note.innerText()).includes("项目A 集合反应 + 全库药剂"), ".eln 集合范围未注明「项目A 集合反应 + 全库药剂」：" + (await note.innerText()));
-    assert((await note.innerText()).includes("全库药剂"), ".eln 集合说明缺全库药剂");
+    await poll(async () => (await note.innerText()).includes("项目A 反应库 + 关联药剂（跨所有药剂库）"), ".eln 集合范围未注明双库范围：" + (await note.innerText()));
+    assert((await note.innerText()).includes("跨所有药剂库"), ".eln 集合说明缺跨药剂库说明");
 
     const kind = page.locator('[data-testid="batch-kind"]');
     const bscope = page.locator('[data-testid="batch-scope"]');
     await kind.selectOption("sample");
     await poll(async () => await bscope.isDisabled(), "批量药剂时集合下拉应禁用");
-    assert((await page.locator('[data-testid="batch-sample-note"]').innerText()).includes("药剂为全局库，始终导出全部药剂"), "批量药剂缺全库提示文案");
-    assert((await bscope.locator("option").allInnerTexts()).join("").includes("全库药剂"), "批量药剂下拉未显示全库药剂");
+    assert((await page.locator('[data-testid="batch-sample-note"]').innerText()).includes("关联药剂跨所有药剂库导出"), "批量药剂缺跨库提示文案");
+    assert((await bscope.locator("option").allInnerTexts()).join("").includes("全库药剂（全部）"), "批量药剂下拉未显示全库药剂");
 
     await kind.selectOption("reaction");
     await poll(async () => await bscope.isEnabled(), "切回批量反应后集合下拉恢复可用");
@@ -907,7 +906,7 @@ try {
     await openSettingsTab("备份");
     await page.locator('[data-testid="backup-retention-note"]').waitFor({ timeout: 5000 });
     const retention = await page.locator('[data-testid="backup-retention-note"]').innerText();
-    assert(retention.includes("最多保留最近 10 个") && retention.includes("手动备份不自动删除"), "保留策略说明不完整：" + retention);
+    assert(retention.includes("最多保留最近 10 个") && retention.includes("手动备份最多保留最近 30 份"), "保留策略说明不完整：" + retention);
     const del = page.locator('[data-testid="backup-delete-backup_20261225_100000_aaaaaaaa"]');
     await del.waitFor({ timeout: 5000 });
     lastDialog = null;

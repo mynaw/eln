@@ -309,8 +309,17 @@ def ensure_sign_table(path: Path | None = None) -> None:
                 status       TEXT    NOT NULL DEFAULT 'signed',
                 unlocked_by  TEXT,
                 unlocked_at  TEXT,
-                reason       TEXT
+                reason       TEXT,
+                meaning      TEXT    DEFAULT '作者',
+                tsa_token    TEXT,
+                tsa_url      TEXT,
+                tsa_gen_time TEXT
             )""")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(record_signatures)")}
+        for col, ddl in (("meaning", "TEXT DEFAULT '作者'"), ("tsa_token", "TEXT"),
+                         ("tsa_url", "TEXT"), ("tsa_gen_time", "TEXT")):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE record_signatures ADD COLUMN {col} {ddl}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sig_owner "
                      "ON record_signatures(owner_type, owner_id)")
         conn.commit()

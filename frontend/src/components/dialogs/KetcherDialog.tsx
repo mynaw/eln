@@ -50,8 +50,16 @@ export function KetcherDialog(props: {
             const r = await api.autoComponentsFromScheme(ownerId, smiles);
             note += r.added ? `，已自动加入 ${r.added} 个组分并填入摩尔质量` : "，反应物/产物已在组成中";
             if (r.removed) note += `，清理了 ${r.removed} 个旧的自动组分`;
+            if (r.matched_by_order && r.matched_by_order.length) {
+              const pairs = r.matched_by_order.map(
+                (m) => `${m.ref_code}↔MW ${m.mw}`).join("、");
+              note += `，按序对应手填编号：${pairs}（请核对顺序）`;
+            }
             if (r.invalid && r.invalid.length) {
               note += `；有 ${r.invalid.length} 个片段无法解析：${r.invalid.slice(0, 3).join("、")}`;
+            }
+            if (r.warnings && r.warnings.length) {
+              note += `；${r.warnings.join("；")}`;
             }
           } catch (e) {
             note += "，但自动填组分失败（" + (e instanceof Error ? e.message : "可手动添加") + "）";

@@ -36,12 +36,14 @@ export function Card({
   extra,
   children,
   className = "",
+  bodyClassName = "p-4",
   actions,
 }: {
   title?: string;
   extra?: string;
   children: ReactNode;
   className?: string;
+  bodyClassName?: string;
   actions?: ReactNode;
 }) {
   return (
@@ -53,7 +55,7 @@ export function Card({
           {actions}
         </header>
       )}
-      <div className="p-4">{children}</div>
+      <div className={bodyClassName}>{children}</div>
     </section>
   );
 }

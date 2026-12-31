@@ -26,6 +26,45 @@ _STATE = threading.local()    # 记录本线程已打开的 Store，供嵌套调
 # 之前 print 接口在 with 里又调 open_store()，不可重入锁直接把自己锁死 —— 见 _ACTIVE。
 
 
+class AttemptLimiter:
+    """轻量进程内失败限流：按 key 计连续失败，窗口内超过上限返回等待秒数。
+
+    用于「已登录后的敏感口令校验」（删库确认、归档密码解锁/修改、改登录密码）。
+    登录接口自身另有按用户名+IP 的限流，不复用本类。成功校验后调用 clear()。
+    """
+    def __init__(self, max_attempts: int = 5, window: float = 60.0,
+                 max_keys: int = 2048):
+        self.max_attempts = max(1, int(max_attempts))
+        self.window = float(window)
+        self.max_keys = int(max_keys)
+        self._lock = threading.Lock()
+        self._items: dict[str, tuple[int, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        for k in [k for k, (_c, ts) in self._items.items() if now - ts >= self.window]:
+            self._items.pop(k, None)
+        if len(self._items) > self.max_keys:
+            overflow = len(self._items) - self.max_keys
+            oldest = sorted(self._items.items(), key=lambda kv: kv[1][1])[:overflow]
+            for k, _ in oldest:
+                self._items.pop(k, None)
+
+    def guard(self, key: str) -> int:
+        """占一次尝试：被限流时返回需等待的秒数，否则返回 0（已计数）。"""
+        now = time.time()
+        with self._lock:
+            self._prune(now)
+            cnt, ts = self._items.get(key, (0, 0.0))
+            if cnt >= self.max_attempts and now - ts < self.window:
+                return int(self.window - (now - ts)) + 1
+            self._items[key] = (cnt + 1 if now - ts < self.window else 1, now)
+            return 0
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._items.pop(key, None)
+
+
 def _mods():
     src = str(src_path())
     if src not in sys.path:
@@ -169,6 +208,9 @@ def signed_status(st, kind: str, oid: int) -> bool:
 
         logger().exception("查询签名状态失败 %s/%s", kind, oid)
         raise HTTPException(500, "无法确认记录的签名状态，已拒绝写入") from exc
+    except OverflowError as exc:
+        # 超大整数无法绑定 SQLite：这是请求数值越界，不是数据库/签名异常。
+        raise HTTPException(422, "记录编号超出可处理范围") from exc
     except Exception as exc:                # noqa: BLE001
         from .logging_setup import logger
 
@@ -178,11 +220,34 @@ def signed_status(st, kind: str, oid: int) -> bool:
 
 
 def guard_unlocked(st, kind: str, oid: int):
-    """已定稿或带有效签名的记录一律拒绝写入（统一保护，所有写入口共用）。"""
+    """已定稿、带有效签名或所在库（含继承链）已锁定的记录一律拒绝写入。"""
     if signed_status(st, kind, oid):
         raise HTTPException(423, "该记录已签名归档，需先用归档密码解锁再改")
     if st.is_locked(kind, oid):
         raise HTTPException(423, "该记录已定稿，先解锁再改")
+    if record_collection_locked(st, kind, oid):
+        raise HTTPException(423, "该库已锁定，请先解锁本库再修改记录")
+
+
+def record_collection_locked(st, kind: str, oid: int) -> bool:
+    """记录所属库或其任一祖先是否处于库级锁定。
+
+    子库入口虽然已关闭，但旧库/旧备份可能带着 parent_id；这里保留祖先链判断，
+    与库级锁定的原始“含子库”语义兼容。
+    """
+    table = "samples" if kind == "sample" else "reactions"
+    row = st.one(f"SELECT collection_id FROM {table} WHERE id=?", (oid,))
+    cid = row["collection_id"] if row else None
+    seen: set[int] = set()
+    while cid is not None and cid not in seen:
+        seen.add(cid)
+        col = st.one("SELECT locked, parent_id FROM collections WHERE id=?", (cid,))
+        if col is None:
+            return False
+        if col["locked"]:
+            return True
+        cid = col["parent_id"]
+    return False
 
 
 def require_owner(st, kind: str, oid: int) -> None:
@@ -203,11 +268,28 @@ def purge_deleted_meta(st, kind: str, oid: int) -> None:
         pass                                      # 老库还没有签名表
 
 
+# 结构输入上限：SMILES 过长时 RDKit 解析近似平方级变慢（实测 2000 个 C 约 39 秒），
+# 必须在进入写锁前就拒绝；真实库现有 SMILES 最长 73 字符，500 字符留足余量。
+# molfile（V2000/V3000）按文本长度给更宽松的上限（真实库现有最长约 2.4K）。
+STRUCTURE_SMILES_MAX = 500
+STRUCTURE_MOLFILE_MAX = 500_000
+
+
 def structure_fields(chem_mod, text: str) -> dict:
     """SMILES / molfile → smiles、molfile、formula、mw；解析失败抛 400。"""
     text = text or ""
     if not text.strip():
         return {"smiles": "", "molfile": None, "formula": "", "mw": None}
+
+    is_molfile = ("\n" in text and
+                  ("V2000" in text or "V3000" in text or "M  END" in text))
+    if is_molfile:
+        if len(text) > STRUCTURE_MOLFILE_MAX:
+            raise HTTPException(
+                400, f"结构文件过大（上限 {STRUCTURE_MOLFILE_MAX} 字符）")
+    elif len(text.strip()) > STRUCTURE_SMILES_MAX:
+        raise HTTPException(
+            400, f"SMILES 过长（上限 {STRUCTURE_SMILES_MAX} 字符）")
 
     # Ketcher(Indigo) 的 molfile 首行标题是空行，chem.load 会 strip 掉首行导致
     # 行号错位、解析失败。这里补一个标题行，其余原样交给它。
@@ -222,4 +304,17 @@ def structure_fields(chem_mod, text: str) -> dict:
         "molfile": info["molfile"],
         "formula": info["formula"],
         "mw": info["mw"],
+        "inchikey": inchikey_from(info["smiles"], info["molfile"]),
     }
+
+
+def inchikey_from(smiles: str | None = None, molfile: str | None = None) -> str | None:
+    """由 SMILES / molfile 计算 InChIKey；解析失败返回 None（不阻塞保存）。"""
+    try:
+        from rdkit import Chem
+        mol = Chem.MolFromSmiles(smiles) if smiles else None
+        if mol is None and molfile:
+            mol = Chem.MolFromMolBlock(molfile, removeHs=False)
+        return Chem.MolToInchiKey(mol) if mol is not None else None
+    except Exception:                               # noqa: BLE001
+        return None

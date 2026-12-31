@@ -59,7 +59,7 @@ def _collect(conn) -> list[dict]:
     rows = conn.execute(
         "SELECT d.id, d.owner_id, r.code, r.title, r.yield_pct, d.smiles "
         "FROM drawings d JOIN reactions r ON r.id = d.owner_id "
-        "WHERE d.owner_type='reaction' AND d.smiles LIKE '%>>%' "
+        "WHERE d.owner_type='reaction' AND d.smiles LIKE '%>%>%' "
         "ORDER BY r.id"
     ).fetchall()
     out = []
@@ -150,7 +150,7 @@ def _reaction_fingerprints(conn) -> list[dict]:
     rows = conn.execute(
         "SELECT d.owner_id, r.code, r.title, r.yield_pct, d.smiles "
         "FROM drawings d JOIN reactions r ON r.id=d.owner_id "
-        "WHERE d.owner_type='reaction' AND d.smiles LIKE '%>>%' ORDER BY r.id"
+        "WHERE d.owner_type='reaction' AND d.smiles LIKE '%>%>%' ORDER BY r.id"
     ).fetchall()
     out = []
     for rid, code, title, yld, smi in rows:

@@ -54,7 +54,7 @@ const getComps = async () => {
   const { fileURLToPath } = await import('node:url');
   const DB = process.env.ELN_TEST_DB ||
     fileURLToPath(new URL('../../_test/eln_e2e.db', import.meta.url));
-  execFileSync('<PYTHON>/python.exe', ['-c',
+  execFileSync('C:/Users/super/miniconda3/python.exe', ['-c',
     `import sqlite3;c=sqlite3.connect(r'${DB}');` +
     `c.execute('update reaction_components set amount=6 where id=17');` +
     `c.execute('update reaction_components set amount=0.86 where id=18');` +

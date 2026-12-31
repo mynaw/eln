@@ -6,7 +6,29 @@ import os
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 from .service import guard_unlocked, open_store, purge_deleted_meta
+from . import audit
+from .service import src_import
 from .write_common import router, _normalize_tags
+from .collection_lock import guard_collection_unlocked
+
+
+def _check_reaction_collection(st, cid) -> None:
+    """反应只能归属反应库（kind='reaction'）；两类库 id 空间重叠，防跨类误归属。"""
+    if cid is None:
+        return
+    row = st.one("SELECT kind FROM collections WHERE id=?", (cid,))
+    if row is None or row["kind"] != "reaction":
+        raise HTTPException(400, "所属反应库不存在或不是反应库")
+    guard_collection_unlocked(st, cid)
+
+
+def _normalize_reaction_standards(fields: dict) -> None:
+    if "reaction_type_class" in fields:
+        try:
+            fields["reaction_type_class"] = src_import(
+                "chemical_standards").normalize_rxno_class(fields["reaction_type_class"]) or None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
 
 
 class ReactionIn(BaseModel):
@@ -19,6 +41,12 @@ class ReactionIn(BaseModel):
     procedure: str | None = None
     yield_pct: float | None = None
     note: str | None = None
+    # ORD 结构化分区 + RXNO 反应类型（2026-12-29）
+    setup: str | None = None
+    workups: str | None = None
+    outcomes: str | None = None
+    reaction_type_class: str | None = None
+    reaction_type: str | None = None
 
 
 class ReactionPatch(BaseModel):
@@ -31,6 +59,11 @@ class ReactionPatch(BaseModel):
     procedure: str | None = None
     yield_pct: float | None = None
     note: str | None = None
+    setup: str | None = None
+    workups: str | None = None
+    outcomes: str | None = None
+    reaction_type_class: str | None = None
+    reaction_type: str | None = None
     tags: list[dict] | None = None
 
 
@@ -41,8 +74,13 @@ def create_reaction(p: ReactionIn) -> dict:
         raise HTTPException(400, "反应标题不能为空")
     fields = {k: v for k, v in p.model_dump().items() if v is not None}
     fields["title"] = title
+    _normalize_reaction_standards(fields)
     with open_store() as (st, _):
-        rid = st.add_reaction(**fields)
+        _check_reaction_collection(st, fields.get("collection_id"))
+        with st.transaction():
+            rid = st.add_reaction(**fields)
+            audit.append(st.conn, "create", "reaction", rid, f"新建反应 {title}",
+                         after={"title": title, "collection_id": fields.get("collection_id")})
     return {"ok": True, "id": rid}
 
 
@@ -59,9 +97,15 @@ def patch_reaction(rid: int, p: ReactionPatch) -> dict:
             raise HTTPException(400, "反应标题不能为空")
         if "tags" in fields:
             fields["tags"] = _normalize_tags(fields["tags"] or [])
+        _normalize_reaction_standards(fields)
+        _check_reaction_collection(st, fields.get("collection_id"))
         with st.transaction():
+            old = dict(st.reaction(rid) or {})
             st.save_snapshot("reaction", rid, "save")
             st.update_reaction(rid, **fields)
+            audit.append(st.conn, "update", "reaction", rid,
+                         f"修改反应 #{rid}：{','.join(fields.keys())}",
+                         before={k: old.get(k) for k in fields}, after=fields)
     return {"ok": True}
 
 
@@ -69,9 +113,13 @@ def patch_reaction(rid: int, p: ReactionPatch) -> dict:
 def remove_reaction(rid: int) -> dict:
     with open_store() as (st, _):
         guard_unlocked(st, "reaction", rid)
+        old = dict(st.reaction(rid) or {})
         with st.transaction():
             st.delete_reaction(rid)
             purge_deleted_meta(st, "reaction", rid)
+            audit.append(st.conn, "delete", "reaction", rid,
+                         f"删除反应 #{rid} {old.get('title') or ''}",
+                         before={"title": old.get("title")})
     return {"ok": True}
 
 
@@ -97,6 +145,8 @@ def branch_reaction(rid: int) -> dict:
             src = st.reaction(rid)
             if src is None:
                 raise HTTPException(404, "反应不存在")
+            # 分支会在同一库新增一条未锁定记录；锁定库/继承锁定的存量子库必须先解锁。
+            guard_collection_unlocked(st, src["collection_id"])
             new_code = _next_branch_code(st, src["code"])
             # 只复制内容字段；不复制 locked / locked_at / 时间戳 / 产率（新实验未做）
             fields = {
@@ -106,12 +156,16 @@ def branch_reaction(rid: int) -> dict:
                 "conditions": src["conditions"],
                 "note": src["note"],
                 "collection_id": src["collection_id"],
+                "setup": src["setup"] if "setup" in src.keys() else None,
+                "workups": src["workups"] if "workups" in src.keys() else None,
+                "outcomes": src["outcomes"] if "outcomes" in src.keys() else None,
+                "reaction_type_class": src["reaction_type_class"] if "reaction_type_class" in src.keys() else None,
+                "reaction_type": src["reaction_type"] if "reaction_type" in src.keys() else None,
             }
             new_id = st.add_reaction(**fields)
 
-            # 组分（保留当量/用量/单位/手写名/手动分子量与关联样品）
-            comp_cols = ("sample_id", "role", "equivalents", "amount", "unit",
-                         "label", "actual", "mw", "source")
+            # 组分（整行内容列统一取词表常量，含功能标签 / 目标产物 / 杂质分类）
+            comp_cols = src_import("reaction_roles").COMPONENT_COPY_FIELDS
             for c in st.components(rid):
                 kw = {k: c[k] for k in comp_cols if k in c.keys()}
                 st.add_component(new_id, **kw)
@@ -142,5 +196,9 @@ def branch_reaction(rid: int) -> dict:
             n_comp = len(st.components(new_id))
             n_draw = len(st.drawings("reaction", new_id))
             n_blk = len(st.blocks("reaction", new_id))
+            audit.append(st.conn, "branch", "reaction", new_id,
+                         f"由反应 #{rid} 另存新分支 {new_code}",
+                         after={"source_id": rid, "code": new_code,
+                                "components": n_comp, "drawings": n_draw, "blocks": n_blk})
     return {"ok": True, "id": new_id, "code": new_code,
             "components": n_comp, "drawings": n_draw, "blocks": n_blk}

@@ -37,6 +37,8 @@ export function blockSeedText(content: unknown): string {
   if (typeof content === "string") return content;
   if (content && typeof content === "object") {
     const o = content as Record<string, unknown>;
+    // 步骤块带用时（与界面一致）：标题（2 h）
+    if (o.title && o.time) return `${String(o.title)}（${String(o.time)}）`;
     const v = o.md ?? o.smiles ?? o.title ?? o.expr ?? o.body ?? "";
     return String(v ?? "");
   }

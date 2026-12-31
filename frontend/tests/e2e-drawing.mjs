@@ -32,8 +32,14 @@ try {
 
   await step("侧栏有整库备份入口", async () => {
     await p.goto(BASE, { waitUntil: "networkidle" });
-    const href = await p.locator("a:has-text('备份')").getAttribute("href");
-    if (!href || !href.includes("/api/export/backup")) throw new Error("备份链接不对");
+    const btn = p.getByTestId("sidebar-backup");
+    if (!(await btn.count())) throw new Error("侧栏缺少整库备份按钮");
+    await btn.click();
+    await p.waitForSelector('[data-testid="collection-lock-notice"]', { timeout: 30000 });
+    const txt = await p.getByTestId("collection-lock-notice").innerText();
+    if (!txt.includes("ELN2-backup-") || !txt.includes(".zip")) {
+      throw new Error("备份未返回落盘路径：" + txt);
+    }
   });
 } finally { await b.close(); }
 console.log(`\n${r.filter(Boolean).length}/${r.length} 通过`);

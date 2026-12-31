@@ -44,16 +44,19 @@ class StoreBlocksMixin:
         return {r["kind"]: r["n"] for r in rows}
 
     def add_block(self, owner_type: str, owner_id: int, kind: str = "text",
-                  content: str = "{}", position=None) -> int:
+                  content: str = "{}", position=None,
+                  created: str | None = None, updated: str | None = None) -> int:
         if position is None:
             row = self.one("""SELECT MAX(position) AS p FROM blocks
                               WHERE owner_type=? AND owner_id=?""",
                            (owner_type, owner_id))
             position = 0 if row is None or row["p"] is None else int(row["p"]) + 1
+        ts = now()
         return self.run("""INSERT INTO blocks
                            (owner_type, owner_id, kind, content, position, created, updated)
                            VALUES (?,?,?,?,?,?,?)""",
-                        (owner_type, owner_id, kind, content, position, now(), now()))
+                        (owner_type, owner_id, kind, content, position,
+                         created or ts, updated or ts))
 
     def update_block(self, bid: int, content=None, kind=None):
         sets, args = ["updated=?"], [now()]

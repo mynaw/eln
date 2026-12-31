@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # 绝不碰生产库 data/eln.db。
 if not os.environ.get("ELN_DB"):
     TMP = Path(tempfile.mkdtemp(prefix="eln2-tz-"))
+    from _eln_tmp import track_temp as _track_temp
+    _track_temp(TMP)
     os.environ["ELN_DATA"] = str(TMP / "data")
     os.environ["ELN_DB"] = str(TMP / "data" / "eln.db")
     os.environ["ELN_AUTH"] = "0"

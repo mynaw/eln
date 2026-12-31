@@ -215,37 +215,71 @@ def open_edge_app(url: str) -> None:
 
 # ---------------------------------------------------------------- 主流程
 
-def _patch_download_dialog() -> None:
-    """让 WebView2 的「另存为」对话框弹出时主窗口一定在前。
+DOWNLOAD_DIR = BASE / "Downloads"
 
-    pywebview 6.2 的 EdgeChrome.on_download_starting 用 SaveFileDialog.ShowDialog
-    弹保存框，但主窗口若无焦点，对话框会藏在后面/只在任务栏闪烁，用户以为
-    「点了导出没反应」（实测 2026-11-25）。这里包装原方法，弹框前激活置前。
-    只改运行期类方法，不动 site-packages；pywebview 升级后找不到就跳过。
+
+def _patch_download_dialog() -> None:
+    """WebView2「另存为」：默认落到项目内 Downloads/，且弹框时主窗口一定在前。
+
+    pywebview 6.2 的 EdgeChrome.on_download_starting 从注册表读 Windows 用户
+    下载目录做 InitialDirectory，并直接用 SaveFileDialog.ShowDialog；主窗口若无
+    焦点，对话框会藏在后面/只在任务栏闪烁，用户以为「点了导出没反应」
+    （实测 2026-11-25）。这里在运行期替换原方法：把 InitialDirectory 指到
+    BASE/Downloads（不存在则创建），弹框前置前主窗口；不动 site-packages，
+    也不改系统注册表下载目录。pywebview 升级后字段不兼容则回退原方法。
     """
     log = logger()
     try:
+        from webview import settings as webview_settings
+        from webview.platforms import edgechromium
         from webview.platforms.edgechromium import EdgeChrome
+
+        # pywebview 6.2.1 的 ALLOW_DOWNLOADS 默认为 False：不打开它，
+        # EdgeChrome.on_download_starting 第一行就 args.Cancel=True 静默丢弃
+        # 所有下载（后端成功打包但既不弹保存框也不落盘）。
+        webview_settings["ALLOW_DOWNLOADS"] = True
+
         original = EdgeChrome.on_download_starting
+        WinForms = edgechromium.WinForms
 
         def patched(self, sender, args):
             try:
+                if not webview_settings.get("ALLOW_DOWNLOADS", True):
+                    log.info("下载被 ALLOW_DOWNLOADS 关闭")
+                    args.Cancel = True
+                    return
+                log.info("下载开始：%s", getattr(args, "ResultFilePath", ""))
+                DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                dialog = WinForms.SaveFileDialog()
+                dialog.InitialDirectory = str(DOWNLOAD_DIR)
+                dialog.Filter = (
+                    self.pywebview_window.localization["windows.fileFilter.allFiles"]
+                    + " (*.*)|*.*"
+                )
+                dialog.RestoreDirectory = True
+                dialog.FileName = os.path.basename(args.ResultFilePath)
                 form = getattr(self, "form", None)
                 if form is not None:
                     form.Activate()
                     form.BringToFront()
                     form.TopMost = True
-                    try:
-                        original(self, sender, args)   # 里面会弹 SaveFileDialog
-                    finally:
+                try:
+                    result = dialog.ShowDialog(form)
+                finally:
+                    if form is not None:
                         form.TopMost = False
-                    return
+                if result == WinForms.DialogResult.OK:
+                    args.ResultFilePath = dialog.FileName
+                    log.info("下载已保存：%s", dialog.FileName)
+                else:
+                    args.Cancel = True
+                    log.info("下载对话框已取消")
             except Exception:                           # noqa: BLE001
-                log.exception("下载对话框置前失败，回退原行为")
-            return original(self, sender, args)
+                log.exception("自定义下载目录失败，回退原行为")
+                return original(self, sender, args)
 
         EdgeChrome.on_download_starting = patched
-        log.info("已挂载导出保存对话框置前补丁")
+        log.info("已挂载导出保存对话框补丁（默认目录 %s）", DOWNLOAD_DIR)
     except Exception:                                   # noqa: BLE001
         log.exception("下载对话框补丁未挂载（pywebview 版本变化？）")
 

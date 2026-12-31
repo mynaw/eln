@@ -53,18 +53,12 @@ try {
     await p.keyboard.press("Escape");
   });
 
-  await step("SDF 导入导出菜单存在", async () => {
+  await step("SDF 导入菜单存在", async () => {
     await p.goto(BASE, { waitUntil: "networkidle" });
     await p.waitForSelector('[data-testid="sidebar-all"]');
     await p.locator("button[title='更多：导入导出与标签']").click();
     await p.waitForSelector("text=导入药剂库（SDF/CSV/Excel/SQLite）", { timeout: 5000 });
-    const href = await p.locator("a:has-text('导出 SDF')").getAttribute("href");
-    if (!href || !href.includes("/api/export/sdf")) throw new Error("导出链接不对");
-    for (const label of ["打印本列表标签", "多选打印标签"]) {
-      if (!(await p.getByRole("button", { name: label }).isVisible())) {
-        throw new Error("菜单缺 " + label);
-      }
-    }
+    // 导出 SDF / 打印标签入口已于 2026-12-30 删除
   });
 } finally {
   await b.close();

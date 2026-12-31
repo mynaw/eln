@@ -1,7 +1,8 @@
-import { attachmentUrl } from "../../api";
+import { attachmentUrl, viewTicketUrls } from "../../api";
 import type { Attachment } from "../../api";
 import { Card, formatSize, iconFor } from "./Primitives";
 import { AlertTriangle, ExternalLink, Paperclip, Upload, X } from "lucide-react";
+import { useEffect, useState } from "react";
 
 export function AttachmentsSection({
   items,
@@ -14,6 +15,41 @@ export function AttachmentsSection({
   onPick: () => void;
   onRemove: (aid: number, title: string) => void;
 }) {
+  const idsKey = items.filter((a) => a.exists).map((a) => a.id).join(",");
+  const [ticketUrls, setTicketUrls] = useState<Record<string, string>>({});
+
+  // 桌面壳里点附件会在系统浏览器新标签打开：预先为附件链接换取短时票据，
+  // 这样点击时仍是原生 <a target="_blank">，不会被弹窗拦截器挡下。
+  useEffect(() => {
+    const ids = idsKey ? idsKey.split(",").map(Number) : [];
+    if (!ids.length) {
+      setTicketUrls({});
+      return;
+    }
+    let alive = true;
+    const refresh = () => {
+      void viewTicketUrls(ids.map(attachmentUrl)).then((map) => {
+        if (alive && Object.keys(map).length) setTicketUrls(map);
+      });
+    };
+    refresh();
+    // 票据 TTL 5 分钟；详情页可能长时间打开，必须提前续期并在回到页面时刷新，
+    // 否则账户模式桌面壳里点击旧链接会被外部浏览器 401（2026-12-30 复审）。
+    const timer = window.setInterval(refresh, 240_000);
+    const onFocus = () => refresh();
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [idsKey]);
+
+  const href = (id: number) => ticketUrls[attachmentUrl(id)] || attachmentUrl(id);
+
   return (
     <Card
       title="附件"
@@ -45,7 +81,7 @@ export function AttachmentsSection({
               </span>
               <div className="min-w-0 flex-1">
                 <a
-                  href={attachmentUrl(a.id)}
+                  href={href(a.id)}
                   target="_blank"
                   rel="noreferrer"
                   className="block truncate text-[12.5px] text-accent hover:underline"
@@ -68,7 +104,7 @@ export function AttachmentsSection({
               </span>
               {a.exists && (
                 <a
-                  href={attachmentUrl(a.id)}
+                  href={href(a.id)}
                   target="_blank"
                   rel="noreferrer"
                   className="shrink-0 text-faint hover:text-accent"

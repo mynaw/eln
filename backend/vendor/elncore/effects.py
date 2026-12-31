@@ -106,13 +106,16 @@ def analyze_fragment(smiles: str):
     return engine().analyze_fragment(smiles)
 
 
-def fragment_candidates(smiles: str, max_atoms: int = 14) -> list[dict]:
+def fragment_candidates(smiles: str, max_atoms: int = 14, mol=None) -> list[dict]:
     """完整分子 → 切断每条非环单键后「较小一侧」的取代基片段。
 
     每条键只取重原子数较少的一段：芳香取代体系里这一段就是取代基，
     另一段是母体。带电的单原子碎片（硝酰氧、羧酸根里的氧）不算独立取代基。
+    mol 可由调用方传入（例如按 molfile 解析的分子），这时返回的 atoms 索引
+    与该 mol 一致，不会与绘图用的原子顺序错位。
     """
-    mol = Chem.MolFromSmiles(smiles or "")
+    if mol is None:
+        mol = Chem.MolFromSmiles(smiles or "")
     if mol is None:
         return []
     n0 = mol.GetNumAtoms()
@@ -160,16 +163,17 @@ def fragment_candidates(smiles: str, max_atoms: int = 14) -> list[dict]:
     return list(out.values())
 
 
-def scan_molecule(smiles: str) -> list[dict]:
+def scan_molecule(smiles: str, mol=None) -> list[dict]:
     """完整分子里有哪些表内基团。返回按取代基大小排序的命中列表。
 
     只保留表内精确命中（不把「推断」当成文献值）；被更大基团包含的碎片
     （羧基里的羟基、硝基里的氧）与同 key 的重复项会被丢掉。
+    mol 传入时扫描这个分子对象本身：atoms 索引可直接用于同一 mol 的绘图高亮。
     """
-    if not smiles:
+    if not smiles and mol is None:
         return []
     found = []
-    for cand in fragment_candidates(smiles):
+    for cand in fragment_candidates(smiles, mol=mol):
         try:
             rec = analyze_fragment(cand["fragment"])
         except Exception:

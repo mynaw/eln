@@ -86,10 +86,12 @@ try {
     if (listRight && rect.x < listRight.x + listRight.width - 2) {
       throw new Error("导出提示被左侧列表遮挡：" + JSON.stringify(rect));
     }
-    await p.screenshot({ path: "<APP>/_shots/e2e-tpl-manager/export_tip.png" });
+    await p.screenshot({ path: "D:/workspace/Buddy/23_ELN2/_shots/e2e-tpl-manager/export_tip.png" });
   });
 
   await step("列表「更多」菜单同样不被裁切", async () => {
+    // 导入药剂库入口仅在药剂列表 tab 显示（2026-12-30 双库细化）
+    await p.getByRole("button", { name: /^药剂\s*\d+$/ }).first().click();
     await p.locator("button[title='更多：导入导出与标签']").click();
     const item = p.getByText("导入药剂库（SDF/CSV/Excel/SQLite）");
     await item.waitFor({ state: "visible", timeout: 5000 });

@@ -9,49 +9,44 @@ class StoreCollectionsMixin:
     def collections(self):
         return self.q("SELECT * FROM collections ORDER BY parent_id, name")
 
-    def default_collection_id(self) -> int:
-        """保证存在一个集合并把它当成默认归宿。
-
-        用作「漏归类 / 删集合」时的兜底，确保样品/反应永远不会游离到 NULL。
-        """
-        row = self.one("SELECT id FROM collections ORDER BY id LIMIT 1")
+    def default_collection_id(self, kind: str = "reaction") -> int:
+        """返回指定类型（reaction/sample）的默认库 id；无则补建。"""
+        row = self.one("SELECT id FROM collections WHERE kind=? AND is_default=1 ORDER BY id LIMIT 1",
+                       (kind,))
         if row:
             return row["id"]
-        # 极端情况：库里一个集合都没有，先造一个
-        return self.run("INSERT INTO collections(name) VALUES (?)", ("我的实验",))
+        return self.run(
+            "INSERT INTO collections(name, parent_id, kind, is_default) VALUES (?,NULL,?,1)",
+            ("默认库", kind))
 
-    def _coll_or_default(self, cid):
-        """把「没选集合 / 虚拟节点」归一到默认集合。
-
-        写入层是最后一道闸门：界面上的「全部条目」(None) 与「未归类」(ORPHAN)
-        都是虚拟节点，没有真实的 collections.id，一旦写进 samples/reactions
-        就会变成 collection_id IS NULL 的孤儿记录——条目会从所属集合里消失。
-        """
+    def _coll_or_default(self, cid, kind: str = "reaction"):
+        """把「没选库 / 虚拟节点」归一到对应类型的默认库。"""
         if cid in (None, "", ORPHAN):
-            return self.default_collection_id()
+            return self.default_collection_id(kind)
         return cid
 
     def orphan_counts(self) -> tuple[int, int]:
-        """返回 (NULL 样品数, NULL 反应数)。药剂是全局库，样品侧恒为 0。"""
+        """返回 (NULL 样品数, NULL 反应数)。"""
+        ns = self.one("SELECT COUNT(*) AS n FROM samples WHERE collection_id IS NULL")["n"]
         nr = self.one("SELECT COUNT(*) AS n FROM reactions WHERE collection_id IS NULL")["n"]
-        return 0, nr
+        return ns, nr
 
     def reassign_orphans(self) -> tuple[int, int]:
-        """保险网：把残留的 collection_id IS NULL 条目归到默认集合，返回修复数。
-
-        正常情况下写入层已经杜绝 NULL，这里只兜底外部导入 / 手工改库 / 旧库迁移
-        可能留下的孤儿，并让自检能校验「绝不丢记录」。
-        """
-        default = self.default_collection_id()
-        c2 = self.conn.execute(
-            "UPDATE reactions SET collection_id=? WHERE collection_id IS NULL", (default,))
-        n2 = c2.rowcount
+        """保险网：把残留的 NULL 归属条目分别归到对应默认库。"""
+        ns = self.conn.execute(
+            "UPDATE samples SET collection_id=? WHERE collection_id IS NULL",
+            (self.default_collection_id("sample"),)).rowcount
+        nr = self.conn.execute(
+            "UPDATE reactions SET collection_id=? WHERE collection_id IS NULL",
+            (self.default_collection_id("reaction"),)).rowcount
         self.conn.commit()
-        return 0, n2
+        return ns, nr
 
-    def add_collection(self, name: str, parent_id=None) -> int:
-        return self.run("INSERT INTO collections(name, parent_id) VALUES (?,?)",
-                        (name, parent_id))
+    def add_collection(self, name: str, parent_id=None, kind: str = "reaction",
+                       is_default: int = 0) -> int:
+        return self.run(
+            "INSERT INTO collections(name, parent_id, kind, is_default) VALUES (?,?,?,?)",
+            (name, parent_id, kind, is_default))
 
     def rename_collection(self, cid: int, name: str):
         self.run("UPDATE collections SET name=? WHERE id=?", (name, cid))
@@ -64,16 +59,19 @@ class StoreCollectionsMixin:
         上提，从根上消除「删集合 → 记录消失」这种假丢失。删的是默认集合本身时，
         先造一个替代默认再挪。
         """
-        default = self.default_collection_id()
+        row = self.one("SELECT kind FROM collections WHERE id=?", (cid,))
+        kind = row["kind"] if row and row["kind"] in ("sample", "reaction") else "reaction"
+        default = self.default_collection_id(kind)
         if cid == default:
             alt = self.one("SELECT id FROM collections WHERE id<>? ORDER BY id LIMIT 1",
                            (cid,))
             if alt is None:
-                alt = self.run("INSERT INTO collections(name) VALUES (?)", ("我的实验",))
+                alt = self.run(
+                    "INSERT INTO collections(name, parent_id, kind, is_default) "
+                    "VALUES (?,NULL,?,0)", ("新建库", kind))
             default = alt
-        # 药剂是全局库，不随集合删除而搬迁
-        self.run("UPDATE reactions SET collection_id=? WHERE collection_id=?",
-                 (default, cid))
+        self.run(f"UPDATE {'samples' if kind == 'sample' else 'reactions'} "
+                 "SET collection_id=? WHERE collection_id=?", (default, cid))
         self.run("UPDATE collections SET parent_id=? WHERE parent_id=?",
                  (default, cid))
         self.run("DELETE FROM collections WHERE id=?", (cid,))

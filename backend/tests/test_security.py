@@ -27,8 +27,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
+from _eln_tmp import track_temp
+
 ROOT = Path(__file__).resolve().parents[2]
 TMP = Path(tempfile.mkdtemp(prefix="eln2-sec-"))
+track_temp(TMP)  # 退出时先关日志/faulthandler 句柄再删（见 _eln_tmp）
 os.environ["ELN_DATA"] = str(TMP / "data")
 os.environ["ELN_DB"] = str(TMP / "data" / "eln.db")
 os.environ["ELN_AUTH"] = "0"
@@ -40,7 +43,7 @@ if str(ROOT / "backend") not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import auth, auth_api, config  # noqa: E402
+from app import auth, auth_api, auth_session, config  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -60,11 +63,14 @@ def isolated_auth():
     auth.USERS_DIR = tmp / "users"
     auth.RECOVERY_DIR = tmp / "recovery"
     auth.SESSIONS_FILE = tmp / "sessions.json"
+    old_session_file = auth_session.SESSIONS_FILE
+    auth_session.SESSIONS_FILE = tmp / "sessions.json"
     auth._accounts_cache.update(sig=None, data={"users": []}, migrated=False)
     auth._sessions = {}
     try:
         yield tmp
     finally:
+        auth_session.SESSIONS_FILE = old_session_file
         for k, v in old.items():
             setattr(auth, k, v)
         auth._accounts_cache.clear()
@@ -95,6 +101,30 @@ class SecurityRegressionTests(unittest.TestCase):
         self.assertTrue(names)
         self.assertFalse(any(n.startswith("data/") for n in names))
         self.assertFalse(any("accounts.json" in n or "sessions.json" in n for n in names))
+
+    def test_source_pack_no_desktop_copy_by_default(self):
+        """2026-12-30 起源码包默认只留 _release/，不复制桌面；显式声明才复制。"""
+        import os
+        spec = importlib.util.spec_from_file_location(
+            "make_source_pack_nodefault_t", ROOT / "tools" / "make_source_pack.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.OUT = TMP / "src-pack-default.zip"
+        desk = TMP / "desk-default"
+        old = os.environ.get("ELN_DESKTOP_DIR")
+        os.environ["ELN_DESKTOP_DIR"] = str(desk)
+        try:
+            mod.main()
+            self.assertTrue(mod.OUT.is_file())
+            self.assertFalse((desk / mod.OUT.name).exists())
+            self.assertEqual(mod.DESKTOP, mod.OUT)
+            mod.main(copy_desktop=True)
+            self.assertTrue((desk / mod.OUT.name).is_file())
+        finally:
+            if old is None:
+                os.environ.pop("ELN_DESKTOP_DIR", None)
+            else:
+                os.environ["ELN_DESKTOP_DIR"] = old
 
     # ------------------------------------------------------------ 2. Host / Origin
     def test_host_whitelist_rejects_dns_rebinding_host(self):

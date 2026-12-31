@@ -6,14 +6,14 @@ import { Button, Dialog } from "../ui";
 import AccountPanel from "./AccountPanel";
 import BackupPanel from "./BackupPanel";
 import ExportPanel from "./ExportPanel";
-import LogPanel from "./LogPanel";
+import InventoryPanel from "./InventoryPanel";
 import WebPanel from "./WebPanel";
 import TimeZonePanel from "./TimeZonePanel";
 import { FieldPicker, SizePicker } from "./LabelOptions";
 import type { Collection } from "../api";
 import type { Selection } from "../App";
 
-type Tab = "print" | "display" | "account" | "export" | "backup" | "log" | "web";
+type Tab = "print" | "display" | "account" | "export" | "backup" | "inventory" | "web";
 
 export default function SettingsDialog({
   onClose,
@@ -70,7 +70,7 @@ export default function SettingsDialog({
       title="设置"
       subtitle="打印与标签、显示时区、账户与管理员、导出与备份、网页访问；桌面端和网页端共用同一份数据"
       onClose={onClose}
-      width={tab === "account" || tab === "log" ? "760px" : "620px"}
+      width={tab === "account" ? "760px" : "620px"}
       footer={
         <>
           {tab === "print" && saved && (
@@ -102,11 +102,9 @@ export default function SettingsDialog({
         <TabButton active={tab === "backup"} onClick={() => setTab("backup")}>
           备份
         </TabButton>
-        {/* 【临时隐藏 2026-12-08】日志仍写入 data/app.log，排查时取消这两处注释即可恢复入口
-        <TabButton active={tab === "log"} onClick={() => setTab("log")}>
-          日志
+        <TabButton active={tab === "inventory"} onClick={() => setTab("inventory")}>
+          库存
         </TabButton>
-        */}
         <TabButton active={tab === "web"} onClick={() => setTab("web")}>
           网页
         </TabButton>
@@ -118,8 +116,8 @@ export default function SettingsDialog({
         <ExportPanel sel={sel} collections={collections} />
       ) : tab === "backup" ? (
         <BackupPanel />
-      ) : /* 【临时隐藏 2026-12-08】取消注释恢复日志面板 */ false && tab === "log" ? (
-        <LogPanel />
+      ) : tab === "inventory" ? (
+        <InventoryPanel />
       ) : tab === "web" ? (
         <WebPanel />
       ) : tab === "account" ? (

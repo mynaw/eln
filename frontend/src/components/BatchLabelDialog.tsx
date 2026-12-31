@@ -1,7 +1,7 @@
 import { ExternalLink, Loader2, Printer } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { LabelOptions as Opts, LabelPair, LabelPlan } from "../api";
-import { api, labelsPlan, labelsUrl } from "../api";
+import { api, labelsPlan, labelsUrl, viewTicketUrls } from "../api";
 import { Button, Dialog } from "../ui";
 import { FieldPicker, SizePicker } from "./LabelOptions";
 
@@ -18,6 +18,7 @@ export default function BatchLabelDialog({
   const [plan, setPlan] = useState<LabelPlan | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [ticket, setTicket] = useState<{ base: string; url: string } | null>(null);
 
   // 初值取设置里的尺寸/份数/字段，改动只作用于这一次打印（不写回设置）
   useEffect(() => {
@@ -60,10 +61,31 @@ export default function BatchLabelDialog({
 
   const pairs: LabelPair[] = items.map((x) => ({ kind: x.kind, id: x.id }));
   const canGenerate = Boolean(opts && plan && plan.labels > 0 && !plan.over_limit && !err);
+  const baseUrl = opts ? labelsUrl(pairs, opts) : "";
+
+  // 桌面壳会在系统浏览器新标签打开标签 PDF，需预取短时票据以带过登录校验
+  useEffect(() => {
+    if (!baseUrl) return;
+    let alive = true;
+    const refresh = () => {
+      void viewTicketUrls([baseUrl]).then((m) => {
+        if (alive) setTicket({ base: baseUrl, url: m[baseUrl] || baseUrl });
+      });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 240_000);
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [baseUrl]);
 
   const generate = () => {
     if (!opts || !canGenerate) return;
-    window.open(labelsUrl(pairs, opts), "_blank", "noopener");
+    window.open(ticket?.base === baseUrl ? ticket.url : baseUrl, "_blank", "noopener");
   };
 
   const toggleField = (key: string) => {

@@ -19,7 +19,9 @@ try {
   await step("设置里有备份 tab", async () => {
     await p.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
     await p.locator("button[title='设置']").click();
-    await p.getByRole("button", { name: "备份", exact: true }).click();
+    // 侧栏也有「备份」按钮，须限定在设置对话框内查找 tab
+    const dlg = p.locator(".fixed.inset-0").last();
+    await dlg.getByRole("button", { name: "备份", exact: true }).click();
     await p.waitForSelector("[data-testid='backup-now']", { timeout: 10000 });
   });
   await step("点击立即备份，显示结果路径与统计", async () => {

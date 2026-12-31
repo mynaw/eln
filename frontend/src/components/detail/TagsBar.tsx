@@ -34,6 +34,8 @@ export function TagsBar({
   const [color, setColor] = useState(TAG_PALETTE[5]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 可复用的已有标签（来自 /api/tags，按名字去重；同类记录的颜色优先）
+  const [suggestions, setSuggestions] = useState<TagItem[]>([]);
 
   const tagsRef = useRef<TagItem[]>(parseTags(raw));
   const confirmedRef = useRef<TagItem[]>(parseTags(raw)); // 最近一次服务端确认/外部同步的状态
@@ -140,6 +142,42 @@ export function TagsBar({
     enqueue(next);
   };
 
+  const loadSuggestions = () => {
+    api.tags()
+      .then((d) => {
+        const prefer = kind === "sample" ? d.samples : d.reactions;
+        const other = kind === "sample" ? d.reactions : d.samples;
+        const m = new Map<string, string>();
+        for (const t of [...(other || []), ...(prefer || [])]) {
+          if (t && t.name) m.set(t.name, t.color);
+        }
+        setSuggestions([...m.entries()]
+          .map(([n, c]) => ({ name: n, color: c }))
+          .sort((a, b) => a.name.localeCompare(b.name, "zh")));
+      })
+      .catch(() => { /* 建议加载失败不影响手动输入 */ });
+  };
+
+  const openAdd = () => {
+    setAdding(true);
+    setError(null);
+    loadSuggestions();
+  };
+
+  // 选择已有标签：直接沿用该标签颜色追加，不重复创建
+  const addExisting = (t: TagItem) => {
+    if (busyRef.current) return;
+    if (tagsRef.current.some((x) => x.name === t.name)) {
+      setError(`标签「${t.name}」已存在`);
+      return;
+    }
+    setAdding(false);
+    setName("");
+    setError(null);
+    setColor(t.color);
+    enqueue([...tagsRef.current, { name: t.name, color: t.color }]);
+  };
+
   const cancelAdd = () => {
     setAdding(false);
     setName("");
@@ -150,11 +188,16 @@ export function TagsBar({
     enqueue(tagsRef.current.filter((x) => x.name !== tagName));
   };
 
+  // 已有标签建议：排除当前记录已带的，按输入内容实时筛选
+  const present = new Set(tags.map((t) => t.name));
+  const q = name.trim().toLowerCase();
+  const suggestList = suggestions.filter(
+    (s) => !present.has(s.name) && (!q || s.name.toLowerCase().includes(q)),
+  );
+
   return (
-    <div
-      className="mt-1.5 flex flex-wrap items-center gap-1"
-      aria-busy={busy || undefined}
-    >
+    <div className="mt-1.5">
+      <div className="flex flex-wrap items-center gap-1" aria-busy={busy || undefined}>
       {tags.map((t) => (
         <span
           key={t.name}
@@ -177,7 +220,7 @@ export function TagsBar({
       {!locked && !adding && (
         <button
           type="button"
-          onClick={() => setAdding(true)}
+          onClick={openAdd}
           disabled={busy}
           className="rounded-full border border-dashed border-line px-1.5 py-0.5 text-[10.5px] leading-none text-faint hover:border-accent-line hover:text-accent disabled:cursor-not-allowed disabled:opacity-40"
           title={busy ? "标签保存中，稍候再添加" : "添加标签"}
@@ -191,7 +234,14 @@ export function TagsBar({
             autoFocus
             value={name}
             maxLength={24}
-            onChange={(e) => { setName(e.target.value); if (error) setError(null); }}
+            onChange={(e) => {
+              const v = e.target.value;
+              setName(v);
+              if (error) setError(null);
+              // 输入的名称正好是已有标签时，沿用它的颜色
+              const hit = suggestions.find((s) => s.name === v.trim());
+              if (hit) setColor(hit.color);
+            }}
             onCompositionStart={() => { composingRef.current = true; }}
             onCompositionEnd={() => { composingRef.current = false; }}
             onKeyDown={(e) => {
@@ -239,6 +289,28 @@ export function TagsBar({
         </span>
       )}
       {error && <span className="text-[10.5px] text-red-600">{error}</span>}
+      </div>
+      {!locked && adding && suggestList.length > 0 && (
+        <div className="mt-1 flex flex-wrap items-center gap-1" data-testid="tag-suggestions">
+          <span className="text-[10.5px] text-faint">已有标签：</span>
+          {suggestList.slice(0, 30).map((s) => (
+            <button
+              key={s.name}
+              type="button"
+              onClick={() => addExisting(s)}
+              disabled={busy}
+              title={`选择已有标签「${s.name}」`}
+              className="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10.5px] leading-none hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+              style={{ borderColor: s.color + "66", backgroundColor: s.color + "18", color: s.color }}
+            >
+              {s.name}
+            </button>
+          ))}
+          {suggestList.length > 30 && (
+            <span className="text-[10.5px] text-faint">… 输入关键词可继续筛选</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

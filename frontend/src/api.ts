@@ -2,6 +2,9 @@ export type Collection = {
   id: number;
   name: string;
   parent_id: number | null;
+  kind: "sample" | "reaction";
+  is_default: number;
+  locked: number;
   samples: number;
   reactions: number;
 };
@@ -10,6 +13,7 @@ export type SampleListItem = {
   id: number;
   code: string | null;
   name: string;
+  name_en: string | null;
   cas: string | null;
   formula: string | null;
   mw: number | null;
@@ -42,12 +46,15 @@ export type RTemplateIn = {
   blocks?: RTemplate["blocks"];
 };
 
-/** 药剂角色标签，与 22_ELN 的 ROLES 一致。 */
-export const SAMPLE_ROLES = ["反应物", "试剂", "催化剂", "溶剂", "产物"] as const;
+/** 逗号分隔的药剂分类/功能标签（不再按 / 拆，新标签含「高纯/专用试剂」）。 */
 export function parseRoles(text: string | null | undefined): string[] {
   if (!text) return [];
-  return String(text).replace(/，/g, ",").replace(/\//g, ",")
-    .split(",").map((x) => x.trim()).filter(Boolean);
+  const out: string[] = [];
+  for (const part of String(text).replace(/，/g, ",").split(",")) {
+    const s = part.trim();
+    if (s && !out.includes(s)) out.push(s);
+  }
+  return out;
 }
 
 export type ReactionListItem = {
@@ -113,7 +120,7 @@ export type SampleRecord = SampleListItem & {
   note: string | null;
   created: string | null;
   locked: number;
-  /** 药剂为全局库，后端新版本可能不再返回集合路径 */
+  /** 药剂库与反应库同级独立；后端不返回集合路径 */
   collection_path?: string;
   /* 库存与安全 / 法规合规（2026-12-13） */
   supplier: string | null;
@@ -130,6 +137,15 @@ export type SampleRecord = SampleListItem & {
   dual_lock: number | null;
   /** 端基构型：手动 α / β（空=未填，导出时可按结构推定） */
   anomer?: string | null;
+  /* GB 30000 / 危化品目录 / GB/T 37885 / InChIKey（2026-12-29） */
+  ghs_signal?: string | null;
+  ghs_codes?: string | null;
+  hazard_list_no?: string | null;
+  category_code?: string | null;
+  inchikey?: string | null;
+  ich_solvent_class?: string | null;
+  gmp_starting_material?: number | null;
+  location_path?: string | null;
 };
 
 export type ReactionRecord = ReactionListItem & {
@@ -137,6 +153,11 @@ export type ReactionRecord = ReactionListItem & {
   note: string | null;
   created: string | null;
   collection_path: string;
+  setup?: string | null;
+  workups?: string | null;
+  outcomes?: string | null;
+  reaction_type_class?: string | null;
+  reaction_type?: string | null;
 };
 
 export type Component = {
@@ -146,8 +167,19 @@ export type Component = {
   amount: number | null;
   unit: string | null;
   actual: number | null;
+  /** 该行摩尔量（mmol），后端按用量/单位/摩尔质量换算；算不出为 null */
+  mmol?: number | null;
+  /** label 存的是 SMILES（由反应式自动建的无关联组分）：界面画结构而非显示原文 */
+  label_is_smiles?: boolean;
   label: string | null;
+  /** 原手填编号/名称（按反应式回填结构后保留） */
+  ref_code?: string | null;
   sample_id: number | null;
+  /** 功能标签（多选，逗号存库、接口返回数组） */
+  function_tags?: string[];
+  casreact_code?: string;
+  is_desired_product?: number | null;
+  impurity_class?: string | null;
   s_name: string | null;
   s_code: string | null;
   s_mw: number | null;
@@ -205,7 +237,8 @@ function errorMessage(status: number, text: string, statusText: string): string 
 }
 
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`/api${path}`, { signal });
+  // 库列表/详情等 JSON 必须实时：避免浏览器启发式缓存拿到旧库/旧归属
+  const res = await fetch(`/api${path}`, { signal, cache: "no-store" });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new ApiError(res.status, errorMessage(res.status, text, res.statusText));
@@ -272,11 +305,24 @@ export const RF_SOLVENTS = ["DCM", "MeOH", "MeCN", "Toluene", "Hexane", "Chlorof
 export const predictRf = (body: { smiles: string; solvent_a: string; solvent_b: string; percent_a: number }) =>
   send<{ ok: boolean; rf: number } & typeof body>("POST", "/rf/predict", body);
 
-/** 日志查看（设置 → 日志）：读日志尾部，最多 500 行。 */
-export const readLogs = (name: string, lines = 200) =>
-  get<{ name: string; path: string; lines: string[]; size: number }>(
-    `/logs?name=${encodeURIComponent(name)}&lines=${lines}`);
-export const openLogsFolder = () => send<{ ok: boolean; path: string }>("POST", "/logs/open-folder");
+/** 库级锁定：定稿锁定 / 解锁 / 批量签名归档（默认库除外）。 */
+export type CollectionLockResult = {
+  ok: boolean;
+  locked: boolean;
+  signed?: boolean;
+  records: number;
+  skipped?: number;
+  skipped_signed?: number;
+  collections: number;
+  pw_set?: boolean;
+};
+export const lockCollection = (id: number, body: {
+  locked: boolean;
+  sign?: boolean;
+  archive_pw?: string;
+  meaning?: string;
+  note?: string;
+}) => send<CollectionLockResult>("POST", `/collections/${id}/lock`, body);
 
 export const api = {
   health: (signal?: AbortSignal) => get<Health>("/health", signal),
@@ -307,11 +353,13 @@ export const api = {
   detail: (kind: "sample" | "reaction", id: number, signal?: AbortSignal) =>
     get<Detail>(`/${kind === "sample" ? "samples" : "reactions"}/${id}`, signal),
 
-  createCollection: (body: { name: string; parent_id?: number | null }) =>
+  createCollection: (body: { name: string; parent_id?: number | null;
+                             kind?: "sample" | "reaction" }) =>
     send<{ id: number }>("POST", "/collections", body),
   patchCollection: (id: number, body: { name?: string; parent_id?: number | null }) =>
     send("PATCH", `/collections/${id}`, body),
-  deleteCollection: (id: number) => send("DELETE", `/collections/${id}`),
+  deleteCollection: (id: number, password = "") =>
+    send("DELETE", `/collections/${id}`, { password }),
 
   createSample: (body: Record<string, unknown>) => send<{ id: number }>("POST", "/samples", body),
   patchSample: (id: number, body: Record<string, unknown>) =>
@@ -341,6 +389,9 @@ export const api = {
       invalid?: string[];
       warnings?: string[];
       items: { role: string; label: string; mw: number }[];
+      matched_by_order?: {
+        id: number; role: string; ref_code: string; label: string; mw: number;
+      }[];
     }>(
       "POST", `/reactions/${rid}/components/from-scheme`, { smiles }),
   patchComponent: (cid: number, body: Record<string, unknown>) =>
@@ -422,6 +473,10 @@ export const api = {
 
   importSdf: (body: { name: string; b64: string; collection_id?: number | null }) =>
     send<{ imported: number }>("POST", "/import/sdf", body),
+  /** 把药剂完整复制到另一个药剂库（原库保留） */
+  sendSample: (sid: number, target_collection_id: number) =>
+    send<{ ok: boolean; id: number; source_id: number; target_collection_id: number }>(
+      "POST", `/samples/${sid}/send`, { target_collection_id }),
   /** 通用药剂库导入：SDF/MOL/SMILES/CSV/TSV/XLSX/JSON/SQLite */
   importLibrary: (body: {
     name: string;
@@ -439,10 +494,15 @@ export const api = {
       structure_failed: number;
     }>("POST", "/import/library", body),
 
-  saveExport: (body: { fmt: string; kind?: string; oid?: number; collection?: string }) =>
+  saveExport: (body: { fmt: string; kind?: string; oid?: number; collection?: string; ids?: number[] }) =>
     send<{ ok: boolean; filename: string; path: string; size: number }>(
       "POST", "/export/save", body),
   openExportsFolder: () => send<{ ok: boolean; path: string }>("POST", "/export/open-folder"),
+
+  /** 侧栏整库备份：后端直接落盘到项目 Downloads/，返回真实路径 */
+  backupToDisk: () => send<{
+    ok: boolean; name: string; path: string; size: number; files: number; attachments: number;
+  }>("POST", "/export/backup-to-disk", {}),
 
   /** 用户数据备份：每次在 user_backups/ 下生成独立目录，不覆盖旧备份 */
   backupUserData: () => send<{
@@ -497,8 +557,10 @@ export const api = {
       signed_at?: string; content_hash?: string; status?: string;
       unlocked_by?: string; unlocked_at?: string; reason?: string }>(
       `/sign/status/${kind}/${id}`),
-  signRecord: (body: { kind: string; id: number; archive_pw?: string; note?: string }) =>
-    send<{ ok: boolean; signed: boolean; signer: string; signed_at: string; content_hash: string }>(
+  signRecord: (body: { kind: string; id: number; archive_pw?: string; note?: string;
+                      meaning?: string; tsa_url?: string }) =>
+    send<{ ok: boolean; signed: boolean; signer: string; signed_at: string; content_hash: string;
+           meaning?: string; signature_mode?: string; tsa_gen_time?: string | null; tsa_note?: string }>(
       "POST", "/sign", body),
   unlockRecord: (body: { kind: string; id: number; password: string; reason?: string }) =>
     send<{ ok: boolean; signed: boolean; unlocked_by: string; unlocked_at: string }>(
@@ -600,6 +662,18 @@ export const smilesUrl = (smiles: string, w: number, h: number) =>
   `/api/structure/smiles.svg?q=${encodeURIComponent(smiles)}&w=${w}&h=${h}`;
 
 export const attachmentUrl = (id: number) => `/api/attachment/${id}`;
+
+/** 桌面壳外部浏览器打开同源链接用：批量签发短时访问票据（5 分钟有效）。
+ *  pywebview 把 target="_blank" 交给系统浏览器，后者没有 WebView2 的登录 cookie。 */
+export async function viewTicketUrls(paths: string[]): Promise<Record<string, string>> {
+  if (!paths.length) return {};
+  try {
+    const d = await send<{ urls: Record<string, string> }>("POST", "/view-tickets", { paths });
+    return d.urls || {};
+  } catch {
+    return {};
+  }
+}
 
 export const exportUrl = (kind: "sample" | "reaction", id: number, fmt: "md" | "pdf" | "docx") =>
   `/api/export/record/${kind}/${id}?fmt=${fmt}`;
@@ -756,3 +830,49 @@ export const labelsPlan = (count: number, o: LabelOptions) => {
 
 export const sdfExportUrl = (collection: string) =>
   `/api/export/sdf?collection=${encodeURIComponent(collection)}`;
+
+export type StructureHit = {
+  kind: "sample" | "reaction";
+  id: number;
+  owner_id?: number;
+  name: string;
+  code: string;
+  smiles: string;
+  inchikey: string;
+  formula: string;
+  mw: number | null;
+  score: number;
+};
+
+export const structureSearch = (q: string, mode: string, threshold = 0.6) => {
+  const p = new URLSearchParams({ q, mode, threshold: String(threshold) });
+  return get<{ mode: string; total: number; items: StructureHit[] }>(
+    `/search/structure?${p.toString()}`);
+};
+
+export type InventoryAlerts = {
+  expiring: Array<Record<string, unknown> & { days_left?: number }>;
+  low_stock: Array<Record<string, unknown>>;
+  empty: Array<Record<string, unknown>>;
+  expired: Array<Record<string, unknown> & { days_left?: number }>;
+};
+
+export const inventoryConsume = (body: {
+  sample_id: number; amount: number; unit?: string; reaction_id?: number; note?: string;
+}) => send<{ ok: boolean; deducted: number | null; remaining: number | null; reason: string }>(
+  "POST", "/inventory/consume", body);
+
+export const inventoryAlerts = (days = 30) =>
+  get<InventoryAlerts>(`/inventory/alerts?days=${days}`);
+
+export const inventoryConsumption = (sampleId?: number) =>
+  get<{ items: Array<Record<string, unknown>> }>(
+    `/inventory/consumption${sampleId ? `?sample_id=${sampleId}` : ""}`);
+
+export const barcodeSolve = (code: string, defaultKind = "sample") =>
+  get<{ ok: boolean; kind: "sample" | "reaction"; id: number; label: string }>(
+    `/barcode/solve?code=${encodeURIComponent(code)}&default_kind=${defaultKind}`);
+
+export const barcodeText = (kind: "sample" | "reaction", id: number) =>
+  get<{ kind: string; id: number; text: string; short_code: string }>(
+    `/barcode/text/${kind}/${id}`);

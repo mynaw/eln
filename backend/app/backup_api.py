@@ -25,7 +25,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from . import auth
+from . import audit, auth
 from . import config as app_config
 from .config import DATA_DIR, FROZEN, ROOT, auth_on
 from .service import open_store
@@ -738,6 +738,17 @@ def restore_user_data(request: Request, body: RestoreIn) -> dict:
             500,
             f"恢复失败，已自动回滚到恢复前状态（自动备份 {auto_dir.name}）：{apply_err}",
         ) from apply_err
+
+    # 审计记录写在恢复后的库里（若恢复的是旧备份，首次 open_store 会补建新表）。
+    # 审计失败不能反过来否定已经成功的恢复，所以吞掉异常。
+    try:
+        with open_store() as (st_after, _):
+            audit.append(st_after.conn, "restore", "backup", None,
+                         f"从备份恢复用户数据：{name}",
+                         after={"backup": name, "auto_backup": auto_dir.name,
+                                "files": files})
+    except Exception:                           # noqa: BLE001
+        pass
 
     mf = {}
     mfp = src / "manifest.json"

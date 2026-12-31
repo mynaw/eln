@@ -19,10 +19,13 @@
 """
 from __future__ import annotations
 
+import math
 import re
 
-# 角色：参与化学计量的行
-REACTIVE_ROLES = ("反应物", "试剂", "产物", "催化剂")
+import reaction_roles as roles
+
+# 角色：参与化学计量的行（起始物料/反应物/试剂/催化剂 + 产物/中间体/副产物）
+REACTIVE_ROLES = roles.REACTIVE_ROLES
 
 MASS_UNITS = {"g": 1.0, "克": 1.0, "mg": 0.001, "毫克": 0.001,
               "kg": 1000.0, "千克": 1000.0, "公斤": 1000.0}
@@ -108,7 +111,7 @@ def eff_eq(c):
     eq = _float(c.get("equivalents"))
     if eq is not None:
         return eq
-    return None if c.get("role") == "溶剂" else 1.0
+    return None if c.get("role") in roles.NON_STOICH_ROLES else 1.0
 
 
 def amount_for_mmol(mmol, unit, mw):
@@ -126,8 +129,16 @@ def amount_for_mmol(mmol, unit, mw):
 def _fmt(x, nd=2):
     if x is None:
         return None
-    x = round(float(x), nd)
-    return int(x) if x == int(x) else x
+    try:
+        x = round(float(x), nd)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(x):
+        return None
+    try:
+        return int(x) if x == int(x) else x
+    except (OverflowError, ValueError):
+        return x
 
 
 def recalc(rows, edited_cid, mode):
@@ -159,7 +170,7 @@ def recalc(rows, edited_cid, mode):
             edited["equivalents"] = 1.0
         a_eq = eff_eq(edited)
         for r in rows:
-            if r["id"] == edited_cid or r.get("role") == "溶剂":
+            if r["id"] == edited_cid or r.get("role") in roles.NON_STOICH_ROLES:
                 continue
             mw = effective_mw(r)
             eq = _float(r.get("equivalents"))
@@ -178,9 +189,9 @@ def recalc(rows, edited_cid, mode):
                     updates.append((r["id"],
                                     {"equivalents": _fmt(mmol_r / mmol_a, 2)}))
     elif mode == "equiv":
-        # 基准 = 第一条能算出摩尔量的反应物/试剂（退而求其次任何行）
+        # 基准 = 第一条能算出摩尔量的起始物料/反应物/试剂（退而求其次任何行）
         base = None
-        for want in ("反应物", "试剂"):
+        for want in roles.BASE_ROLES:
             base = next((r for r in rows
                          if r["id"] != edited_cid
                          and r.get("role") == want
@@ -196,8 +207,8 @@ def recalc(rows, edited_cid, mode):
         mmol_a = row_mmol(base)
         a_eq = eff_eq(base)
         mw = effective_mw(edited)
-        if edited.get("role") == "溶剂":
-            return [], "溶剂不按当量算，请直接填用量。"
+        if edited.get("role") in roles.NON_STOICH_ROLES:
+            return [], f"{edited.get('role') or '该角色'}不按当量算，请直接填用量。"
         if not mw:
             return [], "这一行没有分子量（要关联样品），算不出所需用量。"
         eq_x = _float(edited.get("equivalents"))
@@ -219,7 +230,7 @@ def limiting_row(rows):
     rows = [_asdict(r) for r in rows]
     best, best_v = None, None
     for r in rows:
-        if r.get("role") not in ("反应物", "试剂"):
+        if r.get("role") not in roles.LIMITING_ROLES:
             continue
         mmol = row_mmol(r)
         if mmol is None:
@@ -243,7 +254,7 @@ def yield_report(rows):
     """
     rows = [dict(r) for r in rows]
     base = None
-    for want in ("反应物", "试剂"):
+    for want in roles.BASE_ROLES:
         base = next((r for r in rows
                      if r.get("role") == want and row_mmol(r) is not None), None)
         if base:
@@ -251,7 +262,16 @@ def yield_report(rows):
     if base is None:
         base = next((r for r in rows if row_mmol(r) is not None), None)
     lim = limiting_row(rows)
-    lim_mmol = row_mmol(lim) if lim else None
+    lim_mmol = None
+    if lim is not None:
+        lim_raw = row_mmol(lim)
+        lim_eq = eff_eq(lim)
+        # limiting_row 比较的是「实际摩尔量 ÷ 有效当量」；理论产量必须用这个
+        # 折合后的限量基准，而不是限量试剂的实际摩尔量。例：POCl3 5 当量、
+        # 实际 1.49 mmol 时，折合基准仍是 0.30 mmol，不能拿 1.49 mmol 去乘
+        # 产物分子量（会把理论产量算成约 3 倍以上）。
+        if lim_raw is not None:
+            lim_mmol = lim_raw / lim_eq if lim_eq else lim_raw
     items = []
     for r in rows:
         if r.get("role") != "产物":
@@ -328,26 +348,37 @@ def yield_from_mass(rows, mass_g, product_mw, base_eq=1.0):
     rows = [dict(r) for r in rows]
     mw = _float(product_mw)
     mass = _float(mass_g)
-    if not mw or mw <= 0:
+    if mw is None or not math.isfinite(mw) or mw <= 0:
         return {"ok": False, "note": "先填产物摩尔质量"}
-    if mass is None or mass < 0:
+    if mass is None or not math.isfinite(mass) or mass < 0:
         return {"ok": False, "note": "先填产物质量（克）"}
+    eq = _float(base_eq)
+    if eq is None or not math.isfinite(eq) or eq <= 0:
+        return {"ok": False, "note": "基准当量必须大于 0"}
 
-    # 基准：优先反应物/试剂里当量 == base_eq 且能算出摩尔量的行
+    # 基准：优先起始物料/反应物/试剂里当量 == base_eq 且能算出摩尔量的行
     base = None
-    for want in ("反应物", "试剂"):
+    for want in roles.BASE_ROLES:
         base = next((r for r in rows
                      if r.get("role") == want
-                     and _float(r.get("equivalents")) == base_eq
+                     and _float(r.get("equivalents")) == eq
                      and row_mmol(r) is not None), None)
         if base:
             break
     if base is None:
         return {"ok": False, "note": "没有当量为 1 且能算摩尔量的反应物/试剂（需填用量+分子量）"}
     base_mmol = row_mmol(base)
-    # 收率按当量 1 的产物计：理论摩尔 = 基准摩尔
-    theo_g = base_mmol * mw / 1000.0
+    if base_mmol is None or not math.isfinite(base_mmol):
+        return {"ok": False, "note": "基准行摩尔量无效，请检查用量/分子量"}
+    # 收率按当量 1 的产物计：理论摩尔 = 基准摩尔 ÷ 基准行当量。
+    # 默认 base_eq=1 时与原公式一致；显式传入其它当量值时避免多算。
+    theo_mmol = base_mmol / eq
+    theo_g = theo_mmol * mw / 1000.0
+    if not math.isfinite(theo_mmol) or not math.isfinite(theo_g):
+        return {"ok": False, "note": "数值超出可计算范围，请检查用量、分子量或当量"}
     pct = (mass / theo_g * 100.0) if theo_g else None
+    if pct is not None and not math.isfinite(pct):
+        return {"ok": False, "note": "收率数值超出范围，请检查用量/分子量/当量"}
     name = base.get("s_name") or base.get("label") or "基准"
     return {"ok": True, "base_mmol": _fmt(base_mmol, 2), "theo_g": _fmt(theo_g, 3),
             "pct": _fmt(pct, 1),

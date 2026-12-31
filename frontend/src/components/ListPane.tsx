@@ -1,11 +1,14 @@
 import {
   Check,
   Download,
+  FileArchive,
   FlaskConical,
+  FolderOpen,
   Loader2,
   MoreHorizontal,
   Plus,
   Printer,
+  Send,
   Sparkles,
   TriangleAlert,
   Upload,
@@ -13,10 +16,14 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { ReactNode } from "react";
-import type { ReactionListItem, SampleListItem, SearchItem } from "../api";
-import { api, parseRoles, sdfExportUrl, structureUrl } from "../api";
+import type { Collection, ReactionListItem, SampleListItem, SearchItem } from "../api";
+import { api, parseRoles, structureUrl } from "../api";
 import type { Selection, Tab } from "../App";
+import StructureSearchDialog from "./StructureSearchDialog";
+// 【临时隐藏 2026-12-30】扫码定位功能已注释，入口已删除
+// // import ScanDialog from "./ScanDialog";
 import BatchLabelDialog from "./BatchLabelDialog";
+import SendSampleDialog from "./SendSampleDialog";
 import type { BatchItem } from "./BatchLabelDialog";
 
 type Props = {
@@ -35,6 +42,7 @@ type Props = {
   searching: boolean;
   onRetrySearch: () => void;
   collection: string;
+  sampleLibs?: Collection[];
   tagFilter: string[];
   onTagFilter: (tags: string[]) => void;
   tagOptions: {
@@ -66,6 +74,7 @@ export default function ListPane({
   searching,
   onRetrySearch,
   collection,
+  sampleLibs = [],
   tagFilter,
   onTagFilter,
   tagOptions,
@@ -76,6 +85,8 @@ export default function ListPane({
   const count = results ? results.length : tab === "samples" ? samples.length : reactions.length;
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [menu, setMenu] = useState(false);
+  const [structureOpen, setStructureOpen] = useState(false);
+  // const [scanOpen, setScanOpen] = useState(false);
   const menuAnchor = useRef<HTMLSpanElement>(null);
   // 与导出菜单一致：固定定位并夹在视口内，避免被侧栏裁切
   const menuStyle = (): CSSProperties => {
@@ -90,6 +101,9 @@ export default function ListPane({
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [selectMode, setSelectMode] = useState(false);
   const [batch, setBatch] = useState<BatchItem[] | null>(null);
+  const [exportBusy, setExportBusy] = useState<"pdf" | "eln" | null>(null);
+  const [exportNote, setExportNote] = useState<{ ok: boolean; text: string; path?: string } | null>(null);
+  const [sendSample, setSendSample] = useState<{ id: number; name: string; collection_id: number | null } | null>(null);
   const [importNote, setImportNote] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
@@ -109,9 +123,12 @@ export default function ListPane({
   useEffect(() => {
     setPicked(new Set());
     setSelectMode(false);
+    setExportNote(null);
   }, [tab, collection, results]);
 
   const togglePick = (kind: string, id: number) => {
+    // 多选只作用于当前页签的记录类型；检索结果混有两类时不会误选另一类。
+    if (kind !== (tab === "samples" ? "sample" : "reaction")) return;
     const key = keyOf(kind, id);
     setPicked((prev) => {
       const next = new Set(prev);
@@ -121,7 +138,59 @@ export default function ListPane({
     });
   };
 
-  const pickedItems = currentItems.filter((x) => picked.has(keyOf(x.kind, x.id)));
+  const selectableItems = currentItems.filter(
+    (x) => x.kind === (tab === "samples" ? "sample" : "reaction"));
+  const pickedItems = selectableItems.filter((x) => picked.has(keyOf(x.kind, x.id)));
+  const pickedReactionItems = pickedItems.filter((x) => x.kind === "reaction");
+
+  const startMultiExport = () => {
+    setMenu(false);
+    setPicked(new Set());
+    setExportNote(null);
+    setSelectMode(true);
+  };
+
+  const exportSelectedReactions = async (fmt: "pdf" | "eln") => {
+    const ids = pickedReactionItems.map((x) => x.id);
+    if (!ids.length || exportBusy) return;
+    if (ids.length > 50) {
+      setExportNote({ ok: false, text: "多选导出一次最多 50 个反应，请减少勾选" });
+      return;
+    }
+    setExportBusy(fmt);
+    setExportNote(null);
+    try {
+      if (fmt === "pdf") {
+        const r = await api.batchPdf({ kind: "reaction", ids, title: "实验记录汇编" });
+        setExportNote({
+          ok: true,
+          text: `已导出 ${r.count} 个反应（合并 PDF）：${r.filename}`,
+          path: r.path,
+        });
+      } else {
+        const r = await api.saveExport({ fmt: "eln", ids });
+        setExportNote({
+          ok: true,
+          text: `已导出 ${ids.length} 个反应（.eln 包，含关联药剂）：${r.filename}`,
+          path: r.path,
+        });
+      }
+      setSelectMode(false);
+      setPicked(new Set());
+    } catch (e) {
+      setExportNote({ ok: false, text: e instanceof Error ? e.message : "导出失败" });
+    } finally {
+      setExportBusy(null);
+    }
+  };
+
+  const openExportsFolder = async () => {
+    try {
+      await api.openExportsFolder();
+    } catch (e) {
+      setExportNote({ ok: false, text: e instanceof Error ? e.message : "打开 exports 文件夹失败" });
+    }
+  };
 
   const importLibrary = async (files: FileList | null) => {
     if (!files || !files.length) return;
@@ -135,15 +204,23 @@ export default function ListPane({
         reader.onerror = () => reject(new Error("读文件失败"));
         reader.readAsDataURL(f);
       });
-      // 药剂是全局库，导入时不绑定当前集合
-      const res = await api.importLibrary({ name: f.name, b64 });
+      // 导入到当前选中的药剂库（若选中的是全部药剂则归药剂默认库）
+      const res = await api.importLibrary({
+        name: f.name, b64,
+        collection_id: /^\d+$/.test(collection) ? Number(collection) : undefined,
+      });
+      const targetLib =
+        sampleLibs.find((c) => String(c.id) === collection)?.name
+        ?? sampleLibs.find((c) => c.is_default)?.name;
       const extra = [
         res.skipped ? `跳过 ${res.skipped} 条` : "",
         res.structure_failed ? `${res.structure_failed} 条结构未解析` : "",
       ].filter(Boolean).join("，");
       setImportNote({
         ok: true,
-        text: `已从 ${res.format.toUpperCase()} 导入 ${res.imported} 条` + (extra ? `（${extra}）` : ""),
+        text: `已从 ${res.format.toUpperCase()} 导入 ${res.imported} 条`
+          + (targetLib ? `到药剂库「${targetLib}」` : "")
+          + (extra ? `（${extra}）` : ""),
       });
       onChanged();
     } catch (e) {
@@ -160,11 +237,11 @@ export default function ListPane({
         <div className="flex items-center gap-1 rounded-lg bg-canvas p-0.5">
           <TabButton active={tab === "samples"} onClick={() => onTab("samples")}>
             药剂
-            <span className="ml-1 tabular-nums opacity-60">{samples.length || totals.samples}</span>
+            <span className="ml-1 tabular-nums opacity-60">{totals.samples}</span>
           </TabButton>
           <TabButton active={tab === "reactions"} onClick={() => onTab("reactions")}>
             反应
-            <span className="ml-1 tabular-nums opacity-60">{reactions.length || totals.reactions}</span>
+            <span className="ml-1 tabular-nums opacity-60">{totals.reactions}</span>
           </TabButton>
           <div className="ml-auto flex items-center gap-1.5 pr-1 text-[10.5px] text-faint">
             {loading ? <Loader2 size={12} className="animate-spin" /> : null}
@@ -192,43 +269,47 @@ export default function ListPane({
                   <div className="fixed inset-0 z-40" onClick={() => setMenu(false)} />
                   <div style={menuStyle()}
                     className="fixed z-50 w-64 overflow-hidden rounded-lg border border-line bg-surface shadow-lg">
+{/* 【临时隐藏 2026-12-30】扫码定位入口已删除
                     <button
+                      data-testid="menu-scan"
+                      onClick={() => { setMenu(false); setScanOpen(true); }}
+                      className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] hover:bg-canvas"
+                    >
+                      <Printer size={12} /> 扫码定位（二维码/条码）
+                    </button>
+*/}
+
+                    <button
+                      data-testid="menu-structure-search"
                       onClick={() => {
                         setMenu(false);
-                        fileRef.current?.click();
+                        setStructureOpen(true);
                       }}
                       className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] hover:bg-canvas"
                     >
-                      <Upload size={12} /> 导入药剂库（SDF/CSV/Excel/SQLite）
+                      <Sparkles size={12} /> 结构检索（子结构/相似度）
                     </button>
-                    <a
-                      href={sdfExportUrl(collection)}
-                      onClick={() => setMenu(false)}
-                      className="flex items-center gap-1.5 px-3 py-2 text-[12px] hover:bg-canvas"
-                    >
-                      <Download size={12} /> 导出 SDF
-                    </a>
-                    <button
-                      disabled={currentItems.length === 0}
-                      onClick={() => {
-                        setMenu(false);
-                        setBatch(currentItems);
-                      }}
-                      className="flex w-full items-center gap-1.5 border-t border-line px-3 py-2 text-left text-[12px] hover:bg-canvas disabled:opacity-40"
-                    >
-                      <Printer size={12} /> 打印本列表标签
-                    </button>
-                    <button
-                      disabled={currentItems.length === 0}
-                      onClick={() => {
-                        setMenu(false);
-                        setSelectMode(true);
-                        setPicked(new Set());
-                      }}
-                      className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] hover:bg-canvas disabled:opacity-40"
-                    >
-                      <Check size={12} /> 多选打印标签
-                    </button>
+                    {tab === "reactions" && (
+                      <button
+                        data-testid="menu-multi-export"
+                        onClick={startMultiExport}
+                        className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] hover:bg-canvas"
+                      >
+                        <Download size={12} /> 多选导出反应（PDF / .eln）
+                      </button>
+                    )}
+                    {tab === "samples" && (
+                      <button
+                        onClick={() => {
+                          setMenu(false);
+                          fileRef.current?.click();
+                        }}
+                        className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] hover:bg-canvas"
+                      >
+                        <Upload size={12} /> 导入药剂库（SDF/CSV/Excel/SQLite）
+                      </button>
+                    )}
+                    {/* 【2026-12-30 已删除】导出 SDF / 打印本列表标签 / 多选打印标签 */}
                   </div>
                 </>
               )}
@@ -292,15 +373,15 @@ export default function ListPane({
 
         {tab === "samples" && (
           <div className="border-b border-line px-3 py-1 text-[10.5px] text-faint">
-            药剂为全局库，所有集合共用；不受当前集合筛选影响
+            药剂库与反应库独立管理；反应可从全部药剂库选用药剂
           </div>
         )}
 
         {selectMode && (
           <div className="mt-1.5 flex items-center gap-1.5 rounded-md bg-accent-soft/70 px-2 py-1 text-[11px] text-accent">
-            <span className="tabular-nums">已选 {picked.size}</span>
+            <span className="tabular-nums">已选 {pickedItems.length}</span>
             <button
-              onClick={() => setPicked(new Set(currentItems.map((x) => keyOf(x.kind, x.id))))}
+              onClick={() => setPicked(new Set(selectableItems.map((x) => keyOf(x.kind, x.id))))}
               className="rounded px-1 py-0.5 hover:bg-surface"
             >
               全选
@@ -311,15 +392,45 @@ export default function ListPane({
             >
               清空
             </button>
+            {tab === "reactions" ? (
+              <div className="ml-auto flex items-center gap-1">
+                <button
+                  data-testid="multi-export-pdf"
+                  disabled={pickedReactionItems.length === 0 || exportBusy !== null}
+                  onClick={() => void exportSelectedReactions("pdf")}
+                  title="将勾选的反应合并导出为一个 PDF（最多 50 条，含标签）"
+                  className="flex items-center gap-0.5 rounded bg-accent px-1.5 py-0.5 font-medium text-white hover:bg-[#0b5f58] disabled:opacity-40"
+                >
+                  {exportBusy === "pdf"
+                    ? <Loader2 size={10} className="animate-spin" />
+                    : <Download size={10} />} 合并 PDF
+                </button>
+                <button
+                  data-testid="multi-export-eln"
+                  disabled={pickedReactionItems.length === 0 || exportBusy !== null}
+                  onClick={() => void exportSelectedReactions("eln")}
+                  title="把勾选的反应及关联药剂导出为 .eln 包（最多 50 条）"
+                  className="flex items-center gap-0.5 rounded border border-accent-line bg-surface px-1.5 py-0.5 font-medium text-accent hover:bg-accent-soft disabled:opacity-40"
+                >
+                  {exportBusy === "eln"
+                    ? <Loader2 size={10} className="animate-spin" />
+                    : <FileArchive size={10} />} .eln
+                </button>
+              </div>
+            ) : (
+              <button
+                disabled={pickedItems.length === 0}
+                onClick={() => setBatch(pickedItems)}
+                className="ml-auto flex items-center gap-0.5 rounded bg-accent px-1.5 py-0.5 font-medium text-white hover:bg-[#0b5f58] disabled:opacity-40"
+              >
+                <Printer size={10} /> 打印
+              </button>
+            )}
             <button
-              disabled={picked.size === 0}
-              onClick={() => setBatch(pickedItems)}
-              className="ml-auto flex items-center gap-0.5 rounded bg-accent px-1.5 py-0.5 font-medium text-white hover:bg-[#0b5f58] disabled:opacity-40"
-            >
-              <Printer size={10} /> 打印
-            </button>
-            <button
-              onClick={() => setSelectMode(false)}
+              onClick={() => {
+                setSelectMode(false);
+                setExportNote(null);
+              }}
               className="rounded p-0.5 hover:bg-surface"
               title="退出多选"
             >
@@ -330,6 +441,42 @@ export default function ListPane({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
+        {exportNote && (
+          <div
+            data-testid="multi-export-note"
+            className={
+              exportNote.ok
+                ? "mx-3 mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-2.5 text-[11.5px] leading-5 text-emerald-800"
+                : "mx-3 mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11.5px] leading-5 text-amber-800"
+            }
+          >
+            <div className="min-w-0 flex-1">
+              <div>{exportNote.text}</div>
+              {exportNote.path && (
+                <code className="mt-0.5 block break-all font-mono text-[10px] opacity-80">
+                  {exportNote.path}
+                </code>
+              )}
+            </div>
+            {exportNote.ok && (
+              <button
+                type="button"
+                onClick={() => void openExportsFolder()}
+                className="flex shrink-0 items-center gap-0.5 text-accent hover:underline"
+              >
+                <FolderOpen size={11} /> 打开
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setExportNote(null)}
+              title="关闭"
+              className="shrink-0 text-faint hover:text-ink"
+            >
+              <X size={11} />
+            </button>
+          </div>
+        )}
         {importNote && (
           <div
             className={
@@ -456,7 +603,7 @@ export default function ListPane({
                   if (e.key === "Enter") onSelect({ kind: "sample", id: s.id });
                 }}
                 className={
-                  "flex w-full cursor-pointer items-center gap-3 border-b border-line/60 px-3 py-2.5 text-left transition-colors " +
+                  "group flex w-full cursor-pointer items-center gap-3 border-b border-line/60 px-3 py-2.5 text-left transition-colors " +
                   (checked || active ? "bg-accent-soft" : "hover:bg-canvas/70")
                 }
               >
@@ -491,6 +638,11 @@ export default function ListPane({
                       {s.mw ? s.mw.toFixed(1) : ""}
                     </span>
                   </div>
+                  {s.name_en && (
+                    <div className="truncate text-[10.5px] leading-tight text-faint" title={s.name_en}>
+                      {s.name_en}
+                    </div>
+                  )}
                   <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
                     {s.code && <span className="font-mono text-[10.5px]">{s.code}</span>}
                     {s.code && (s.formula || s.state || parseRoles(s.roles).length) && (
@@ -505,6 +657,20 @@ export default function ListPane({
                     {s.state && <span className="truncate">· {s.state}</span>}
                   </div>
                 </div>
+                {sampleLibs.length > 1 && (
+                  <button
+                    type="button"
+                    data-testid="sample-send"
+                    title="复制并发送到其它药剂库"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSendSample({ id: s.id, name: s.name, collection_id: s.collection_id });
+                    }}
+                    className="shrink-0 rounded p-1 text-faint opacity-60 hover:bg-surface hover:text-accent group-hover:opacity-100"
+                  >
+                    <Send size={12} />
+                  </button>
+                )}
               </div>
             );
           })}
@@ -567,7 +733,37 @@ export default function ListPane({
           })}
       </div>
 
+      {sendSample && (
+        <SendSampleDialog
+          sampleId={sendSample.id}
+          sampleName={sendSample.name}
+          currentCollectionId={sendSample.collection_id}
+          libraries={sampleLibs}
+          onClose={() => setSendSample(null)}
+          onSent={(_newId, targetName) => {
+            setSendSample(null);
+            setImportNote({ ok: true, text: `已复制到药剂库「${targetName}」，原药剂保留` });
+            onChanged();
+          }}
+        />
+      )}
       {batch && <BatchLabelDialog items={batch} onClose={() => setBatch(null)} />}
+{/* 【临时隐藏 2026-12-30】扫码定位弹窗已注释
+      {scanOpen && (
+        <ScanDialog defaultKind={tab === "samples" ? "sample" : "reaction"} onClose={() => setScanOpen(false)}
+          onPick={(kind, id) => onSelect({ kind, id })} />
+      )}
+*/}
+
+      {structureOpen && (
+        <StructureSearchDialog
+          onClose={() => setStructureOpen(false)}
+          onPick={(kind, id) => {
+            setStructureOpen(false);
+            onSelect({ kind, id });
+          }}
+        />
+      )}
     </section>
   );
 }

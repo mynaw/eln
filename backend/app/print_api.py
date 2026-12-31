@@ -57,6 +57,8 @@ FIELD_LABELS = {
     "location": "存放",
     "purity": "纯度",
     "date": "日期",
+    "qr": "二维码",
+    "barcode": "Code128 条码",
 }
 
 
@@ -163,7 +165,9 @@ def _record(st, kind: str, oid: int) -> dict:
     row = st.one(f"SELECT * FROM {table} WHERE id=?", (oid,))
     if not row:
         raise HTTPException(404, "记录不存在")
-    return dict(row)
+    d = dict(row)
+    d["_kind"], d["_oid"] = kind, oid
+    return d
 
 
 def _structure_image(chem, rec, w_px: int = 420, h_px: int = 260):
@@ -255,6 +259,18 @@ def _draw_label(c: canvas.Canvas, x: float, y: float, w: float, h: float,
 
     text_x = pad
     text_w = w - 2 * pad
+    text_right = w - pad
+    code_type = "qr" if "qr" in fields else ("barcode" if "barcode" in fields else None)
+    if code_type and rec.get("_oid"):
+        from .service import src_import
+        bc = src_import("barcode")
+        code_size = min(h - 2 * pad, 14 * mm * scale) if code_type == "qr" else                     min(h * 0.45, 34 * mm * scale)
+        code_x = w - pad - (code_size if code_type == "qr" else code_size)
+        bc.draw_on_pdf(c, rec.get("_kind", "sample"), rec["_oid"],
+                       code_x, pad, code_type=code_type,
+                       inchikey=rec.get("inchikey"), size=code_size,
+                       text=bc.text_from_record(rec))
+        text_right = code_x - 1.5 * mm
     if include_structure and img is not None:
         img_w = min(w * 0.36, 16 * mm * scale)
         img_h = h - 2 * pad
@@ -262,9 +278,10 @@ def _draw_label(c: canvas.Canvas, x: float, y: float, w: float, h: float,
             c.drawImage(img, pad, pad, width=img_w, height=img_h,
                         preserveAspectRatio=True, anchor="w", mask="auto")
             text_x = pad + img_w + 1.2 * mm
-            text_w = w - text_x - pad
         except Exception:                     # noqa: BLE001
             pass
+    # 文本区域 = 结构图右侧到条码左侧之间（同时勾选结构图+二维码时不能互相覆盖）
+    text_w = max(8 * mm, text_right - text_x)
 
     name = (rec.get("name") or rec.get("title") or "").strip() or "（未命名）"
     name_lines, name_size = _name_lines(
@@ -425,18 +442,20 @@ def _parse_items(st, items: str | None, collection: str | None,
             raise HTTPException(400, "collection 参数不合法：应为 all / orphan / 数字集合 id")
         if st.one("SELECT id FROM collections WHERE id=?", (cid,)) is None:
             raise HTTPException(400, "集合不存在")
-    if default_kind == "sample":
-        # 药剂是全局库：打印药剂标签不受集合筛选影响（恒取全库）
-        return [("sample", r["id"]) for r in st.q("SELECT id FROM samples ORDER BY id")]
-    sql = "SELECT id FROM reactions WHERE 1=1"
+    table = "samples" if default_kind == "sample" else "reactions"
+    sql = f"SELECT id FROM {table} WHERE 1=1"
     args: tuple = ()
     if collection == "orphan":
         sql += " AND collection_id IS NULL"
     elif collection != "all":
+        cid = int(collection)
+        crow = st.one("SELECT kind FROM collections WHERE id=?", (cid,))
+        if crow is None or crow["kind"] != default_kind:
+            raise HTTPException(400, "所选库不存在或与记录类型不匹配")
         sql += " AND collection_id=?"
-        args = (int(collection),)
+        args = (cid,)
     sql += " ORDER BY id"
-    return [("reaction", r["id"]) for r in st.q(sql, args)]
+    return [(default_kind, r["id"]) for r in st.q(sql, args)]
 
 
 @router.get("/label/{kind}/{oid}.pdf")
@@ -527,6 +546,17 @@ def _quote(s: str) -> str:
 
 # ---------------------------------------------------------------- A4 打印页
 
+def _fmt_block_time(value) -> str:
+    """笔记块创建时间 → 'YYYY-MM-DD HH:MM'（兼容旧的无偏移字符串）。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    try:
+        return datetime.fromisoformat(s.replace(" ", "T", 1)).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return s
+
+
 @page_router.get("/print/{kind}/{oid}", response_class=HTMLResponse)
 def print_page(kind: str, oid: int, auto: int = 0):
     if kind not in ("sample", "reaction"):
@@ -552,9 +582,14 @@ def print_page(kind: str, oid: int, auto: int = 0):
         except Exception:                           # noqa: BLE001 —— 判定失败不影响打印
             anomer_text = ""
     title = (rec.get("name") or rec.get("title") or "").strip() or f"{kind}-{oid}"
+    try:
+        tags_text = src_import("store_tags").tag_text(rec.get("tags"))
+    except Exception:                               # noqa: BLE001 —— 标签解析失败不影响打印
+        tags_text = ""
     rows = []
     pairs = [
         ("编号", rec.get("code")),
+        ("标签", tags_text),
         ("CAS", rec.get("cas")),
         ("分子式", rec.get("formula")),
         ("分子量", f"{float(rec['mw']):.2f}" if rec.get("mw") else ""),
@@ -572,17 +607,41 @@ def print_page(kind: str, oid: int, auto: int = 0):
 
     comp_html = ""
     if comps:
-        body = "".join(
-            f"<tr><td>{html.escape(str(c.get('role') or ''))}</td>"
-            f"<td>{html.escape(str(c.get('s_name') or c.get('label') or ''))}</td>"
-            f"<td>{'' if c.get('equivalents') is None else c['equivalents']}</td>"
-            f"<td>{'' if c.get('amount') is None else c['amount']} {html.escape(str(c.get('unit') or ''))}</td>"
-            f"<td>{'' if c.get('actual') is None else c.get('actual')}</td></tr>"
-            for c in comps
-        )
+        try:
+            stoich_mod = src_import("stoich")
+            roles_mod = src_import("reaction_roles")
+        except Exception:                          # noqa: BLE001
+            stoich_mod = None
+            roles_mod = None
+        rows_html = []
+        for c in comps:
+            mm = None
+            if stoich_mod is not None:
+                try:
+                    mm = stoich_mod.row_mmol(c)
+                except Exception:                  # noqa: BLE001
+                    mm = None
+            amt = ("" if c.get("amount") is None
+                   else f"{c['amount']} {c.get('unit') or ''}".strip())
+            try:
+                mw = (stoich_mod.effective_mw(c) if stoich_mod is not None
+                      else (c.get("mw") if c.get("mw") is not None else c.get("s_mw")))
+            except Exception:                      # noqa: BLE001
+                mw = c.get("mw") if c.get("mw") is not None else c.get("s_mw")
+            mw_text = "" if mw is None else f"{float(mw):g}"
+            rows_html.append(
+                f"<tr><td>{html.escape(str(c.get('role') or ''))}</td>"
+                f"<td>{html.escape(roles_mod.comp_name(c) if roles_mod else str(c.get('s_name') or c.get('label') or ''))}</td>"
+                f"<td>{html.escape(mw_text)}</td>"
+                f"<td>{html.escape(amt)}</td>"
+                f"<td>{'' if mm is None else f'{mm:.2f}'}</td>"
+                f"<td>{'' if c.get('equivalents') is None else c['equivalents']}</td>"
+                f"<td>{'' if c.get('actual') is None else c.get('actual')}</td></tr>"
+            )
+        body = "".join(rows_html)
         comp_html = (
             "<h2>反应组成</h2><table class='grid'><thead><tr>"
-            "<th>角色</th><th>物质</th><th>当量</th><th>用量</th><th>实测 g</th>"
+            "<th>角色</th><th>物质</th><th>摩尔质量</th><th>用量</th><th>摩尔量</th><th>当量</th><th>实测 g</th>"
             f"</tr></thead><tbody>{body}</tbody></table>"
         )
 
@@ -593,15 +652,61 @@ def print_page(kind: str, oid: int, auto: int = 0):
 
     block_html = ""
     if blocks:
+        blocktext = src_import("blocktext")
         items = []
+        n_step = 0
         for b in blocks:
             try:
-                content = json.loads(b.get("content") or "{}")
-            except ValueError:
+                kind = b.get("kind") or "text"
+                if kind == "step":
+                    n_step += 1
+                    v = blocktext.view(kind, b.get("content"), step_no=n_step)
+                else:
+                    v = blocktext.view(kind, b.get("content"))
+            except Exception:                  # noqa: BLE001
                 continue
-            text = content.get("md") or content.get("body") or content.get("expr") or ""
-            if text:
-                items.append(f"<p class='pre'>{html.escape(text)}</p>")
+            meta_bits: list[str] = []
+            frag = ""
+            if v["kind"] == "step":
+                dur = v["duration"]
+                if dur:
+                    meta_bits.append(f"用时：{dur}")
+                body = v["body"]
+                frag = f"<p class='pre'><b>{html.escape(v['head'])}</b>"
+                if body:
+                    frag += f"<br>{html.escape(body)}"
+                frag += "</p>"
+            elif v["kind"] == "chem":
+                t = v["text"]
+                if t:
+                    frag = f"<p class='pre'>结构：{html.escape(t)}</p>"
+            elif v["kind"] == "table":
+                cols = v["cols"]
+                if cols:
+                    rows_html = "".join(
+                        "<tr>" + "".join(
+                            f"<td>{html.escape(str(x))}</td>"
+                            for x in r)
+                        + "</tr>" for r in v["rows"])
+                    head_html = "".join(f"<th>{html.escape(x)}</th>" for x in cols)
+                    frag = (f"<table class='grid'><thead><tr>{head_html}</tr></thead>"
+                            f"<tbody>{rows_html}</tbody></table>")
+            elif v["kind"] == "calc":
+                t = v["text"]
+                if t:
+                    frag = f"<p class='pre'>{html.escape(t)}</p>"
+            else:
+                t = v["text"]
+                if t:
+                    frag = f"<p class='pre'>{html.escape(t)}</p>"
+            ts = _fmt_block_time(b.get("created"))
+            if ts:
+                meta_bits.append(f"创建 {ts}")
+            if not frag:
+                continue
+            if meta_bits:
+                frag += f"<div class='meta'>{html.escape(' · '.join(meta_bits))}</div>"
+            items.append(frag)
         if items:
             block_html = "<h2>实验笔记</h2>" + "".join(items)
 
@@ -621,6 +726,7 @@ def print_page(kind: str, oid: int, auto: int = 0):
   table.grid th, table.grid td {{ border: 1px solid #d9dde4; padding: 3px 6px; text-align: left; }}
   h2 {{ font-size: 12.5px; margin: 14px 0 4px; padding-bottom: 2px; border-bottom: 1px solid #e6e8ec; }}
   .pre {{ white-space: pre-wrap; margin: 0; }}
+  .meta {{ color: #8a94a2; font-size: 10.5px; text-align: right; margin: 1px 0 8px; }}
   .bar {{ position: fixed; right: 18px; top: 14px; }}
   .bar button {{ font: inherit; padding: 6px 14px; border: 1px solid #d9dde4; background: #fff; border-radius: 6px; cursor: pointer; }}
   @media print {{ .bar {{ display: none; }} }}

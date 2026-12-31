@@ -18,6 +18,8 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
+from _eln_tmp import track_temp
+
 from app import backup_api
 from app.main import app
 
@@ -25,6 +27,7 @@ from app.main import app
 class RestoreTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="eln2-restore-"))
+        track_temp(self.tmp)          # 即使 tearDown 时 worker 线程还占着库，退出时兜底清理
         self.old_db = os.environ.get("ELN_DB")
         self.old_data = os.environ.get("ELN_DATA")
         os.environ["ELN_DB"] = str(self.tmp / "eln.db")

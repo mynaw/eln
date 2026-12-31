@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from . import auth
 from .config import auth_on, auth_from_env, ensure_db, reset_db_override, set_db_override
 from .net_guard import has_forwarded_headers, is_local_request
+from .service import AttemptLimiter
 
 router = APIRouter(prefix="/api/auth")
 
@@ -28,6 +29,11 @@ _FAILS: dict[str, tuple[int, float]] = {}
 _FAIL_MAX = 5
 _FAIL_WINDOW = 60.0
 _FAIL_KEYS_MAX = 2048          # 字典上限：防止随机用户名/多 IP 把内存撑大
+# 按 IP 的总登录尝试上限：随机用户名会绕过「用户名+IP」计数，但不该绕过 IP 维度。
+_IP_FAIL_MAX = 30
+_IP_KEYS_MAX = 4096
+_IP_FAILS: dict[str, tuple[int, float]] = {}
+_USER_PW_LIMIT = AttemptLimiter(max_attempts=5, window=60.0)
 
 
 def _prune_fails(now: float) -> None:
@@ -47,6 +53,17 @@ def _fail_key(name: str, host: str) -> str:
     raw = ((name or "").strip().lower() + "|" + (host or "")).encode(
         "utf-8", "surrogatepass")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _prune_ip_fails(now: float) -> None:
+    """清理过期的按 IP 计数（调用方持 _FAIL_LOCK）。"""
+    expired = [k for k, (_c, ts) in _IP_FAILS.items() if now - ts >= _FAIL_WINDOW]
+    for k in expired:
+        _IP_FAILS.pop(k, None)
+    if len(_IP_FAILS) > _IP_KEYS_MAX:
+        oldest = sorted(_IP_FAILS.items(), key=lambda kv: kv[1][1])[:len(_IP_FAILS) - _IP_KEYS_MAX]
+        for k, _ in oldest:
+            _IP_FAILS.pop(k, None)
 
 
 def _loopback_host_header(request: Request) -> bool:
@@ -176,6 +193,12 @@ def login(p: Credentials, response: Response, request: Request) -> dict:
     now = time.time()
     with _FAIL_LOCK:
         _prune_fails(now)
+        _prune_ip_fails(now)
+        ip_cnt, ip_ts = _IP_FAILS.get(host, (0, 0.0))
+        if ip_cnt >= _IP_FAIL_MAX and now - ip_ts < _FAIL_WINDOW:
+            wait = int(_FAIL_WINDOW - (now - ip_ts)) + 1
+            raise HTTPException(429, f"登录尝试过于频繁，请 {wait} 秒后再试")
+        _IP_FAILS[host] = (ip_cnt + 1 if now - ip_ts < _FAIL_WINDOW else 1, now)
         cnt, ts = _FAILS.get(key, (0, 0.0))
         if cnt >= _FAIL_MAX and now - ts < _FAIL_WINDOW:
             wait = int(_FAIL_WINDOW - (now - ts)) + 1
@@ -188,6 +211,8 @@ def login(p: Credentials, response: Response, request: Request) -> dict:
         raise HTTPException(401, "账户或密码不对")
     with _FAIL_LOCK:
         _FAILS.pop(key, None)
+        # 不清 IP 计数：成功登录不能把同一 IP 刚累积的随机用户名失败归零，
+        # 否则低权限账号可交替登录绕过 IP 维度限流（2026-12-30 复审 R6）。
     _ensure_user_db(me["id"])
     response.set_cookie(auth.COOKIE, token, httponly=True, samesite="lax",
                         secure=_secure_cookie(request),
@@ -210,8 +235,13 @@ def change_password(p: PasswordChange, request: Request) -> dict:
     me = auth.session_user(request.cookies.get(auth.COOKIE))
     if not me:
         raise HTTPException(401, "未登录")
+    key = f"user-pw|{me['id']}"
+    wait = _USER_PW_LIMIT.guard(key)
+    if wait:
+        raise HTTPException(429, f"密码尝试次数过多，请 {wait} 秒后再试")
     try:
         auth.change_own_password(me["name"], p.old, p.new)
     except auth.AuthError as exc:
         raise HTTPException(400, str(exc))
+    _USER_PW_LIMIT.clear(key)
     return {"ok": True}

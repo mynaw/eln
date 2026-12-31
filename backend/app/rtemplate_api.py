@@ -19,9 +19,11 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
+from . import audit
 from .api import get_conn
 from .config import db_path
 from .service import open_store
+from .collection_lock import guard_collection_unlocked
 
 router = APIRouter(prefix="/api/rtemplates")
 
@@ -153,6 +155,8 @@ def create_template(p: TemplateIn) -> dict:
                  json.dumps([b.model_dump() for b in p.blocks], ensure_ascii=False),
                  created))
             tid = cur.lastrowid
+            audit.append(st.conn, "create", "reaction_template", tid,
+                         f"新建反应模板 {p.name.strip()}")
     return {"ok": True, "id": tid}
 
 
@@ -161,6 +165,8 @@ def delete_template(tid: int) -> dict:
     with open_store() as (st, _):
         ensure_table(st.conn)
         st.run("DELETE FROM reaction_templates WHERE id=?", (tid,))
+        audit.append(st.conn, "delete", "reaction_template", tid,
+                     f"删除反应模板 #{tid}")
     return {"ok": True}
 
 
@@ -180,9 +186,13 @@ def apply_template(tid: int, p: ApplyIn) -> dict:
                 t = st.one("SELECT * FROM reaction_templates WHERE id=?", (tid,))
                 if t is None:
                     raise HTTPException(404, "模板不存在")
-                if p.collection_id is not None and st.one(
-                        "SELECT id FROM collections WHERE id=?", (p.collection_id,)) is None:
-                    raise HTTPException(400, "集合不存在")
+                if p.collection_id is not None:
+                    crow = st.one("SELECT kind FROM collections WHERE id=?", (p.collection_id,))
+                    if crow is None or crow["kind"] != "reaction":
+                        raise HTTPException(400, "集合不存在或不是反应库")
+                    guard_collection_unlocked(st, p.collection_id)
+                else:
+                    guard_collection_unlocked(st, st.default_collection_id("reaction"))
                 comps = json.loads(t["components"] or "[]")
                 blocks = json.loads(t["blocks"] or "[]")
                 rid = st.add_reaction(
@@ -203,6 +213,10 @@ def apply_template(tid: int, p: ApplyIn) -> dict:
                 for i, b in enumerate(blocks):
                     st.add_block("reaction", rid, b.get("kind") or "text",
                                  json.dumps(_block_content(b), ensure_ascii=False), i)
+                audit.append(st.conn, "create", "reaction", rid,
+                             f"应用反应模板 #{tid} 新建反应 {p.title.strip()}",
+                             after={"template_id": tid, "components": len(comps),
+                                    "blocks": len(blocks)})
     except sqlite3.IntegrityError as exc:
         raise HTTPException(400, "模板引用的药剂不存在或数据不合法") from exc
     except ValueError as exc:

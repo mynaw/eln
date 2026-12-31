@@ -39,11 +39,13 @@ SUPPORTED_EXTENSIONS = (
 
 # samples 表可写的业务列（不含 id / collection_id / created / updated / locked）
 SAMPLE_COLUMNS = (
-    "code", "name", "cas", "smiles", "molfile", "formula", "mw",
+    "code", "name", "name_en", "cas", "smiles", "molfile", "formula", "mw",
     "amount", "unit", "purity", "state", "location", "note", "roles",
     "supplier", "batch", "expiry_date", "storage_cond", "opened_date",
     "stock_min", "hazard", "sds_url", "hazard_class", "control_type",
     "filing_no", "dual_lock",
+    "ghs_signal", "ghs_codes", "hazard_list_no", "category_code", "inchikey",
+    "ich_solvent_class", "gmp_starting_material",
 )
 
 # 列名别名（比较时统一 normalize：小写、去括号内容、去空白/下划线/连字符/点/斜杠）
@@ -56,8 +58,9 @@ def _norm_header(text: Any) -> str:
 
 _ALIASES: dict[str, set[str]] = {
     "name": {"name", "名称", "品名", "药品名称", "药剂名称", "药剂名", "化合物", "化合物名",
-             "化合物名称", "中文名", "英文名", "compound", "compoundname",
+             "化合物名称", "中文名", "compound", "compoundname",
              "chemical", "chemicalname", "drug", "drugname", "title", "中文名称"},
+    "name_en": {"nameen", "英文名", "英文名称", "englishname", "english", "ename"},
     "code": {"code", "编号", "货号", "目录号", "产品编号", "产品号", "cat", "catno",
              "catalogno", "catalog", "catalognumber", "产品目录号"},
     "cas": {"cas", "cas号", "casno", "casnumber", "casregistrynumber", "cas登记号"},
@@ -67,7 +70,7 @@ _ALIASES: dict[str, set[str]] = {
     "formula": {"formula", "分子式", "molecularformula", "化学式"},
     "mw": {"mw", "分子量", "分子质量", "molecularweight", "molweight", "molwt",
            "分子量mw", "相对分子质量"},
-    "amount": {"amount", "用量", "数量", "库存量", "quantity", "qty", "库存数量"},
+    "amount": {"amount", "存量", "用量", "数量", "库存量", "quantity", "qty", "库存数量"},
     "unit": {"unit", "单位"},
     "purity": {"purity", "纯度", "含量", "assay"},
     "state": {"state", "状态", "性状", "外观", "appearance"},
@@ -95,6 +98,13 @@ _ALIASES: dict[str, set[str]] = {
                      "管控", "管制"},
     "filing_no": {"filingno", "登记号", "备案号", "登记证号", "filingnumber"},
     "dual_lock": {"duallock", "双人双锁", "双锁", "双人保管"},
+    "ghs_signal": {"ghssignal", "信号词", "ghs信号词"},
+    "ghs_codes": {"ghscodes", "h语句", "h代码", "hazardstatementcode", "危险性说明代码"},
+    "hazard_list_no": {"hazardlistno", "危化品目录序号", "危险化学品目录序号", "目录序号"},
+    "category_code": {"categorycode", "分类编码", "试剂分类编码", "gbt37885编码", "gb分类码"},
+    "inchikey": {"inchikey"},
+    "ich_solvent_class": {"ichsolventclass", "残留溶剂类别", "ichq3c类别", "溶剂分级"},
+    "gmp_starting_material": {"gmpstartingmaterial", "gmp起点", "gmp起始物料"},
 }
 _ALIAS_INDEX: dict[str, str] = {}
 for _col, _names in _ALIASES.items():
@@ -210,6 +220,22 @@ def map_row(raw: dict, index: int) -> dict:
             if b is not None:
                 out["dual_lock"] = b
             continue
+        if col == "gmp_starting_material":
+            # 与 dual_lock 同一套布尔解析：存 0/1 整数，不能存 “是/否”文本，
+            # 否则前端 record.gmp_starting_material === 1 判假、编辑一次即被清零。
+            b = _parse_bool_int(value)
+            if b is not None:
+                out["gmp_starting_material"] = b
+            continue
+        if col == "ich_solvent_class":
+            # 与单条写接口共用词表校验，非法值整份导入返回 400（不写脏数据）
+            from .service import src_import
+            try:
+                out["ich_solvent_class"] = src_import(
+                    "chemical_standards").normalize_ich_solvent_class(_clean(value))
+            except ValueError as exc:
+                raise ValueError(f"第 {index} 行：{exc}") from exc
+            continue
         text = _clean(value)
         if text:
             out[col] = text
@@ -218,10 +244,10 @@ def map_row(raw: dict, index: int) -> dict:
         extra_text = "；".join(extras)
         out["note"] = (f"{out['note']}；{extra_text}" if out.get("note") else extra_text)
 
-    if not any(out.get(k) for k in ("name", "cas", "smiles", "molfile", "code")):
+    if not any(out.get(k) for k in ("name", "name_en", "cas", "smiles", "molfile", "code")):
         return {}
     if not out.get("name"):
-        out["name"] = (out.get("cas") or out.get("code")
+        out["name"] = (out.get("name_en") or out.get("cas") or out.get("code")
                        or (out.get("smiles") or "")[:40]
                        or f"导入药剂 {index}")
     return out
@@ -361,12 +387,12 @@ def _parse_sqlite(path: Path, table: str | None) -> Iterator[dict]:
     except sqlite3.DatabaseError as exc:
         raise ValueError("不是有效的 SQLite 数据库：" + str(exc)) from exc
     try:
-        tables = [r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
-            "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-    except sqlite3.DatabaseError as exc:
-        raise ValueError("不是有效的 SQLite 数据库：" + str(exc)) from exc
-    try:
+        try:
+            tables = [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("不是有效的 SQLite 数据库：" + str(exc)) from exc
         if not tables:
             raise ValueError("SQLite 库里没有表")
         if table:

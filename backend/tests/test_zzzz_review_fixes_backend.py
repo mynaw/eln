@@ -21,11 +21,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
+from _eln_tmp import track_temp
+
 ROOT = Path(__file__).resolve().parents[2]
 _review_tmp = os.environ.get("ELN_REVIEW_TMP")
 TMP_BASE = (Path(_review_tmp) if _review_tmp
             else Path(tempfile.gettempdir()) / "eln2_review_tmp2")
 TMP_BASE.mkdir(parents=True, exist_ok=True)
+if not _review_tmp:
+    track_temp(TMP_BASE)             # 退出时兜底清理固定测试根目录
 
 if not os.environ.get("ELN_DB"):
     _BOOT = Path(tempfile.mkdtemp(prefix="eln2-review-boot-", dir=str(TMP_BASE)))
@@ -54,6 +58,7 @@ import app.main as main_mod  # noqa: E402
 def isolated_env(*, auth_enabled: bool = False):
     """独立 data/DB/accounts/sessions/backup 根，避免影响其他测试模块。"""
     tmp = Path(tempfile.mkdtemp(prefix="eln2-review-", dir=str(TMP_BASE)))
+    track_temp(tmp)
     data = tmp / "data"
     data.mkdir(parents=True)
     root_db = data / "eln.db"

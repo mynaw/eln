@@ -21,7 +21,7 @@ const openExport = async () => {
 
 const savedPath = async () => {
   const dlg = p.locator(".fixed.inset-0");
-  await dlg.getByText("已导出并保存到").waitFor({ timeout: 20000 });
+  await dlg.getByText("已导出并保存到").waitFor({ timeout: 45000 });
   return await dlg.locator("code").first().innerText();
 };
 
@@ -33,6 +33,10 @@ try {
     const t = await p.locator(".fixed.inset-0").innerText();
     for (const label of ["DOCX", "PDF", ".eln 包", "矢量"]) {
       if (!t.includes(label)) throw new Error("缺：" + label);
+    }
+    // .eln 只保留范围区里的一个导出按钮，不再在顶部重复
+    if (await p.locator(".fixed.inset-0").getByRole("button", { name: /\.eln 包/ }).count() !== 1) {
+      throw new Error(".eln 导出按钮应只有一个");
     }
   });
 

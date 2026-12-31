@@ -35,6 +35,7 @@ export function Dialog({
   width = "560px",
   dirty = false,
   busy = false,
+  compact = false,
 }: {
   title: string;
   subtitle?: string;
@@ -46,6 +47,8 @@ export function Dialog({
   dirty?: boolean;
   /** 保存/请求进行中：禁止通过 Esc / 遮罩 / × 关闭 */
   busy?: boolean;
+  /** 紧凑弹窗：更小的外边距/内边距，用于内容较大但需一屏显示完整的弹窗 */
+  compact?: boolean;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const requestClose = useGuardedDialogClose({ dirty, busy, onClose });
@@ -68,16 +71,18 @@ export function Dialog({
       ref={rootRef}
       data-eln-dialog="1"
       aria-busy={busy || undefined}
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink/25 p-6"
+      className={`fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink/25 ${
+        compact ? "p-1.5" : "p-6"
+      }`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
-        className="mt-10 w-full overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_48px_rgba(16,24,40,0.18)]"
+        className={`${compact ? "mt-0" : "mt-10"} w-full overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_48px_rgba(16,24,40,0.18)]`}
         style={{ maxWidth: width }}
       >
-        <header className="flex items-start gap-3 border-b border-line px-5 py-3.5">
+        <header className={`flex items-start gap-3 border-b border-line ${compact ? "px-3 py-2" : "px-5 py-3.5"}`}>
           <div className="min-w-0">
             <h2 className="text-[14px] font-medium text-ink">{title}</h2>
             {subtitle && <p className="mt-0.5 truncate text-[11.5px] text-muted">{subtitle}</p>}
@@ -91,9 +96,11 @@ export function Dialog({
             <X size={15} />
           </button>
         </header>
-        <div className="px-5 py-4">{children}</div>
+        <div className={compact ? "px-3 py-2" : "px-5 py-4"}>{children}</div>
         {footer && (
-          <footer className="flex items-center justify-end gap-2 border-t border-line bg-canvas/60 px-5 py-3">
+          <footer className={`flex items-center justify-end gap-2 border-t border-line bg-canvas/60 ${
+            compact ? "px-3 py-1.5" : "px-5 py-3"
+          }`}>
             {footer}
           </footer>
         )}

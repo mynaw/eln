@@ -4,17 +4,52 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import secrets
 import tempfile
 import time
 from fastapi import File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from . import auth
+from . import audit, auth
 from .service import guard_unlocked, open_store
 from .write_common import (Owner, _UPLOAD_AUTH_MAX, _UPLOAD_AUTH_TTL, _UPLOAD_AUTHS, _UPLOAD_LOCK, router)
 
 _ATTACH_NAME_MAX = 255
+
+# Windows 保留设备名（不区分大小写；带扩展名时也保留，如 CON.txt / NUL.pdf）。
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_WIN_BAD_NAME_CHARS = set('<>:"/\\|?*')
+
+
+def _safe_upload_name(raw: str) -> str:
+    """把上传文件名归一为可安全落盘的 basename。
+
+    旧逻辑只做 os.path.basename 就拼临时文件路径，CON/NUL/aux.txt/<>/\n 等
+    Windows 保留名或非法字符会在写临时文件时抛 OSError 变成 500。这里在
+    创建任何文件前先校验，非法名返回 400；路径分隔符仍按旧语义只保留尾段。
+    """
+    text = str(raw or "")
+    name = text.replace("\\", "/").rstrip("/").split("/")[-1].strip()
+    if not name:
+        return "附件"
+    if len(name) > _ATTACH_NAME_MAX:
+        raise HTTPException(400, f"文件名过长（最多 {_ATTACH_NAME_MAX} 个字符）")
+    if name in (".", "..") or not name.rstrip(". "):
+        raise HTTPException(400, "文件名不合法")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _WIN_BAD_NAME_CHARS
+           for ch in name):
+        raise HTTPException(
+            400, "文件名包含非法字符（不能含控制字符或 < > : \" | ? *）")
+    core = name.rstrip(" .")
+    stem = core.split(".", 1)[0].strip().upper()
+    if stem in _WIN_RESERVED_NAMES or re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem):
+        raise HTTPException(400, "文件名不能使用 Windows 保留设备名（如 CON/NUL/AUX）")
+    return name
 
 
 def _limits() -> tuple[int, int]:
@@ -52,6 +87,8 @@ class AttachAuthorizeIn(BaseModel):
 
 def _check_owner(st, owner_type: str, owner_id: int) -> None:
     """校验附件归属记录存在且未锁定/未签名；否则 404 / 423。"""
+    if owner_type not in ("sample", "reaction"):
+        raise HTTPException(400, "归属类型只能是 sample / reaction")
     table = "samples" if owner_type == "sample" else "reactions"
     if st.one(f"SELECT id FROM {table} WHERE id=?", (owner_id,)) is None:
         raise HTTPException(404, "归属记录不存在")
@@ -72,6 +109,7 @@ def authorize_attachment(p: AttachAuthorizeIn) -> dict:
             413, f"单个附件硬上限 {_limits()[1] // (1024 * 1024)} MB")
     if not (p.name or "").strip():
         raise HTTPException(400, "缺少文件名")
+    name = _safe_upload_name(p.name)
     me = auth.current()
     with open_store() as (st, _):
         _check_owner(st, p.owner_type, p.owner_id)
@@ -83,7 +121,7 @@ def authorize_attachment(p: AttachAuthorizeIn) -> dict:
     now = time.time()
     rec = {"exp": now + _UPLOAD_AUTH_TTL, "uid": (me or {}).get("id") or "",
            "owner_type": p.owner_type, "owner_id": int(p.owner_id),
-           "name": p.name, "size": int(p.size)}
+           "name": name, "size": int(p.size)}
     with _UPLOAD_LOCK:
         _prune_upload_auths(now)
         _UPLOAD_AUTHS[token] = rec
@@ -177,7 +215,7 @@ def upload_attachment(p: AttachIn) -> dict:
         blocker = auth.quota_blocker(me["id"], len(blob) / (1024 * 1024))
         if blocker:
             raise HTTPException(413, blocker)
-    name = os.path.basename(p.name) or "附件"
+    name = _safe_upload_name(p.name)
     kind = p.kind or _guess_kind(name)
     tmpdir = tempfile.mkdtemp(prefix="eln2-up-")
     src = os.path.join(tmpdir, name)
@@ -194,6 +232,9 @@ def upload_attachment(p: AttachIn) -> dict:
             with st.transaction():
                 st.save_snapshot(p.owner_type, p.owner_id, "save")
                 aid = st.import_attachment(p.owner_type, p.owner_id, src, kind, title=name)
+                audit.append(st.conn, "create", "attachment", aid, f"上传附件 {name}",
+                             after={"owner_type": p.owner_type, "owner_id": p.owner_id,
+                                    "kind": kind, "title": name})
     finally:
         import shutil
 
@@ -217,7 +258,11 @@ def _import_streamed_attachment(src: str, owner_type: str, owner_id: int,
         _check_owner(st, owner_type, owner_id)
         with st.transaction():
             st.save_snapshot(owner_type, owner_id, "save")
-            return st.import_attachment(owner_type, owner_id, src, kind, title=name)
+            aid = st.import_attachment(owner_type, owner_id, src, kind, title=name)
+            audit.append(st.conn, "create", "attachment", aid, f"上传附件 {name}",
+                         after={"owner_type": owner_type, "owner_id": owner_id,
+                                "kind": kind, "title": name})
+            return aid
 
 
 @router.post("/attachments/stream")
@@ -236,9 +281,10 @@ async def upload_attachment_stream(
     按 Content-Length + 实际写入字节数双重限制，超过硬上限立即中断。
     小文件也可走这里（≤64MB 免授权）。
     """
-    if len(name or "") > _ATTACH_NAME_MAX:
-        raise HTTPException(400, f"文件名过长（最多 {_ATTACH_NAME_MAX} 个字符）")
-    name = os.path.basename(name or "") or "附件"
+    name = _safe_upload_name(name)
+    # multipart 表单参数不像 JSON 模型那样有 Literal 校验，必须在写临时文件前拒绝。
+    if owner_type not in ("sample", "reaction"):
+        raise HTTPException(400, "归属类型只能是 sample / reaction")
     token = (upload_token_header or auth_token or "").strip()
     clen = file.size if isinstance(file.size, int) else 0
     if clen > _limits()[1]:
@@ -298,13 +344,19 @@ async def upload_attachment_stream(
 @router.delete("/attachments/{aid}")
 def remove_attachment(aid: int) -> dict:
     with open_store() as (st, _):
-        row = st.one("SELECT owner_type, owner_id FROM attachments WHERE id=?", (aid,))
+        row = st.one("SELECT * FROM attachments WHERE id=?", (aid,))
         if row is None:
             return {"ok": True}
         guard_unlocked(st, row["owner_type"], row["owner_id"])
         with st.transaction():
             st.save_snapshot(row["owner_type"], row["owner_id"], "save")
+            old = dict(row)
             st.delete_attachment(aid)
+            audit.append(st.conn, "delete", "attachment", aid,
+                         f"移除附件登记 {old.get('title') or old.get('path') or aid}",
+                         before={"owner_type": old.get("owner_type"),
+                                 "owner_id": old.get("owner_id"),
+                                 "title": old.get("title"), "path": old.get("path")})
     auth.invalidate_usage_cache(auth.current() and auth.current()["id"])
     return {"ok": True}
 

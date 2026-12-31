@@ -33,8 +33,11 @@ def main() -> int:
 
     import uvicorn
 
+    # 与 web.py / shell.py / webapi.py 对齐：不信任 X-Forwarded-*。
+    # 否则同机反代透传的转发头会改写 request.client.host，登录限流键与
+    # 本机专用接口判定都会失真（net_guard 本身仍会拒绝带转发头的本机请求）。
     uvicorn.run("app.main:app", host=args.host, port=args.port,
-                reload=args.reload, log_level="info")
+                reload=args.reload, log_level="info", proxy_headers=False)
     return 0
 
 

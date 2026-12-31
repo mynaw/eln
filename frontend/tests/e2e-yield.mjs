@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'node:url';
 
 const BASE = 'http://127.0.0.1:8767';
-const PY = '<PYTHON>/python.exe';
+const PY = 'C:/Users/super/miniconda3/python.exe';
 const DB = process.env.ELN_TEST_DB ||
   fileURLToPath(new URL('../../_test/eln_e2e.db', import.meta.url));
 const getYield = async () => {

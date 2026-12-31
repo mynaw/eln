@@ -20,6 +20,7 @@ from .write_attachments import (  # noqa: F401
     _import_streamed_attachment,
 )
 from . import (  # noqa: F401
+    collection_lock,
     write_collections,
     write_samples,
     write_reactions,

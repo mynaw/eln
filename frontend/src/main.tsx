@@ -49,7 +49,7 @@ class Boundary extends React.Component<{ children: React.ReactNode }, { error: E
         <div style={{ padding: 24, fontFamily: "Microsoft YaHei, system-ui, sans-serif" }}>
           <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>界面出错了</h2>
           <p style={{ fontSize: 13, color: "#69707d", margin: "0 0 12px" }}>
-            错误已记录到 <code>data/app.log</code>。刷新页面通常能继续用。
+            错误已记录。刷新页面通常能继续用；如反复出现，请联系管理员排查。
           </p>
           <pre style={{ fontSize: 12, background: "#f5f6f8", padding: 12, borderRadius: 8, overflow: "auto" }}>
             {this.state.error.message}

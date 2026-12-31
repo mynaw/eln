@@ -14,6 +14,10 @@ type Status = {
   unlocked_by?: string;
   unlocked_at?: string;
   reason?: string;
+  meaning?: string;
+  signature_mode?: string;
+  tsa_gen_time?: string | null;
+  tsa_url?: string | null;
 };
 
 /** 签名状态徽章——供详情头等处复用。 */
@@ -35,7 +39,9 @@ export function SignatureBadge({
     <button
       onClick={onClick}
       className="flex items-center gap-1 rounded border border-accent-line bg-accent-soft px-1.5 py-0.5 text-[10.5px] text-accent"
-      title={`由 ${status.signer} 于 ${status.signed_at} 签名 · 哈希 ${status.content_hash?.slice(0, 8)}`}
+      title={`${status.meaning || "作者"}签名：${status.signer} 于 ${status.signed_at} · ${
+        status.signature_mode === "rfc3161" ? "RFC3161 可信时间戳" : "本地时间戳"
+      } · 哈希 ${status.content_hash?.slice(0, 8)}`}
     >
       <FileCheck2 size={11} />
       已签名 · 只读
@@ -71,6 +77,8 @@ export default function SignatureDialog({
   const [newPw2, setNewPw2] = useState("");
   const [pwMode, setPwMode] = useState(false);
   const [note, setNote] = useState("");
+  const [meaning, setMeaning] = useState("作者");
+  const [tsaUrl, setTsaUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -99,7 +107,8 @@ export default function SignatureDialog({
     setBusy(true); setErr(null);
     try {
       if (mode === "sign") {
-        await api.signRecord({ kind, id, archive_pw: pw, note: note.trim() || undefined });
+        await api.signRecord({ kind, id, archive_pw: pw, note: note.trim() || undefined,
+                               meaning, tsa_url: tsaUrl.trim() || undefined });
       } else {
         await api.unlockRecord({ kind, id, password: pw, reason: note.trim() || undefined });
       }
@@ -200,6 +209,37 @@ export default function SignatureDialog({
             修改归档密码
           </button>
         )}
+        {mode === "sign" && !changing && (
+          <>
+            <label className="block">
+              <span className="mb-1 block text-[11px] text-muted">签名含义（21 CFR Part 11）</span>
+              <select
+                data-testid="sign-meaning"
+                value={meaning}
+                onChange={(e) => setMeaning(e.target.value)}
+                className="h-9 w-full rounded border border-line bg-surface px-2 text-[12.5px] outline-none focus:border-accent-line"
+              >
+                <option value="作者">作者（记录实验人）</option>
+                <option value="复核">复核（审核数据完整性）</option>
+                <option value="批准">批准（放行 / 定稿）</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-[11px] text-muted">RFC 3161 可信时间戳服务（可选）</span>
+              <input
+                data-testid="sign-tsa-url"
+                value={tsaUrl}
+                onChange={(e) => setTsaUrl(e.target.value)}
+                placeholder="留空则使用本地时间戳"
+                className="h-9 w-full rounded border border-line bg-surface px-2 text-[12px] outline-none focus:border-accent-line"
+              />
+              <span className="mt-1 block text-[10.5px] text-faint">
+                填写 TSA URL 后会请求第三方时间戳并校验 CMS 签名与受信任证书链
+                （信任根可用 ELN_TSA_CA_FILE 配置）；也可设环境变量 ELN_TSA_URL。
+              </span>
+            </label>
+          </>
+        )}
         {firstSign && (
           <label className="block">
             <span className="mb-1 block text-[11px] text-muted">再输一次</span>
@@ -236,7 +276,7 @@ export default function SignatureDialog({
 }
 
 /** 签名状态 hook——独立导出，后续功能可直接读取签名状态。 */
-export function useSignature(kind: "sample" | "reaction", id: number) {
+export function useSignature(kind: "sample" | "reaction", id: number, externalVersion = 0) {
   const [status, setStatus] = useState<Status | null>(null);
   const [version, setVersion] = useState(0);
   useEffect(() => {
@@ -246,6 +286,6 @@ export function useSignature(kind: "sample" | "reaction", id: number) {
       .then((s) => { if (!cancelled) setStatus(s); })
       .catch(() => { if (!cancelled) setStatus(null); });
     return () => { cancelled = true; };
-  }, [kind, id, version]);
+  }, [kind, id, version, externalVersion]);
   return { status, refresh: () => setVersion((v) => v + 1) };
 }

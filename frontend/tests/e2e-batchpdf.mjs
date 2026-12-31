@@ -33,6 +33,7 @@ try {
     await dlg.getByRole("button", { name: "生成批量报告" }).click();
     // 最多等 90 秒（每条 PDF 3-4 秒）
     await dlg.getByText(/已保存 E2E测试汇编.*\.pdf/).waitFor({ timeout: 90000 });
+    await dlg.getByRole("button", { name: "打开 exports 文件夹" }).waitFor({ timeout: 5000 });
   });
 } finally {
   await b.close();

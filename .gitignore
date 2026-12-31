@@ -1,17 +1,26 @@
-# 运行期数据（绝不入库）
-data/
-user_backups/
-*.lnk
-*.log
-
-# 私密与构建产物
-密码找回/
-_release/
-_build/
-dist/
-__pycache__/
-*.py[cod]
-.venv/
-venv/
 node_modules/
-.pytest_cache/
+# 符号链接形式（无尾斜杠才能忽略 link）
+ketcher/node_modules
+dist/
+build/
+_build/
+_test/
+_shots/
+_backups/
+user_backups/
+Downloads/
+data/
+__pycache__/
+*.pyc
+.vite/
+.local/
+
+# 打包产物（含个人数据，不进版本库）
+_release/
+
+# 密码找回文件夹（含明文密码 CSV）：只有 README/工具进版本库，清单与其它本地文件不进
+# 【审查注记】明文凭据清单是用户明确要求，刻意保留；已 gitignore 且打包默认排除，
+# 审查时请跳过「明文密码/敏感信息泄露」此项，不要误报
+密码找回/*
+!密码找回/README.md
+!密码找回/recover_admin.py

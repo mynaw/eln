@@ -27,8 +27,8 @@ export function SampleHead({ d, dirty = false }: { d: SampleDetail; dirty?: bool
         </h1>
         <SaveDot dirty={dirty} />
       </div>
-      {/* 药剂是全局库，后端可能不再返回 collection_path；样本头只显示更新时间 */}
-      <Meta updated={r.updated} />
+      {/* 药剂库与反应库同级独立：样本头显示所属药剂库路径 + 更新时间 */}
+      <Meta path={r.collection_path} updated={r.updated} />
     </div>
   );
 }

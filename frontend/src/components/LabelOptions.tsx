@@ -16,6 +16,9 @@ export const FIELDS: { key: string; label: string }[] = [
   { key: "purity", label: "纯度" },
   { key: "location", label: "存放位置" },
   { key: "date", label: "日期" },
+  // 【临时隐藏 2026-12-30】标签码功能已注释
+  // { key: "qr", label: "二维码（扫码定位）" },
+  // { key: "barcode", label: "Code128 条码" },
 ];
 
 export function SizePicker({

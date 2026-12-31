@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .config import db_path
@@ -33,6 +33,27 @@ def exports_dir() -> Path:
     d = Path(db_path()).parent / "exports"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def enforce_export_quota(path: Path) -> None:
+    """账户模式下复核 exports/ 配额；超限删除本次产物并返回 413。
+
+    配额把 exports/ 计入占用（auth.usage_mb），但导出产物是落盘文件，必须在
+    文件写完后复核，否则子账号可无限导出把配额顶爆（2026-12-30 审查）。
+    管理员 / 无配额（quota_mb=0）账户不受影响。
+    """
+    from . import auth
+    user = auth.current()
+    if not user or not user.get("quota_mb"):
+        return
+    auth.invalidate_usage_cache(user["id"])
+    err = auth.quota_blocker(user["id"])
+    if err:
+        try:
+            path.unlink(missing_ok=True)
+        finally:
+            auth.invalidate_usage_cache(user["id"])
+        raise HTTPException(413, err)
 
 
 def _safe(name: str, fallback: str = "export") -> str:
@@ -119,23 +140,18 @@ def export_record(kind: str, oid: int, fmt: str = Query("md")):
     )
 
 
-@router.get("/backup")
-def export_backup():
-    """整库备份：eln.db + attachments 打成一个 zip。
+def _snapshot_backup(tmpdir: Path) -> tuple[Path, Path | None, int]:
+    """在写锁内做 SQLite 在线备份 + 附件快照；返回 (eln.db, attachments, 附件数)。
 
-    2026-12-19 审查修复：在写锁内同时完成 SQLite 在线备份与附件复制到临时目录，
-    再在锁外压缩。这样不会出现「枚举完附件、锁释放后附件被并发删除」导致备份失败
-    或 zip 与库不一致。
+    2026-12-19 审查修复：锁内同时完成备份与附件复制，避免枚举附件后并发删除
+    导致失败或 zip 与库不一致。压缩一律放到锁外执行。
     """
-    import tempfile
-    import zipfile
-
     with open_store() as (st, _):
         attach = Path(st.attach_dir)
-        tmpdir = tempfile.mkdtemp(prefix="eln2-bak-")
-        snap = os.path.join(tmpdir, "eln.db")
-        st.backup_to(snap)                     # SQLite 在线备份，避免拷到写一半的库
-        dst_attach = Path(tmpdir) / "attachments"
+        snap = tmpdir / "eln.db"
+        st.backup_to(str(snap))                # SQLite 在线备份，避免拷到写一半的库
+        dst_attach = tmpdir / "attachments"
+        n_attach = 0
         if attach.is_dir():
             for f in attach.rglob("*"):
                 if not f.is_file():
@@ -144,25 +160,95 @@ def export_backup():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     shutil.copy2(f, dst)
+                    n_attach += 1
                 except FileNotFoundError:
                     continue                   # 并发的个别缺失不致命
+    return snap, (dst_attach if dst_attach.is_dir() else None), n_attach
 
-    # 压缩放到锁外面：附件可能很多，压包时不该占着数据库
-    out = os.path.join(tmpdir, "ELN2-backup.zip")
+
+def _zip_backup(snap: Path, dst_attach: Path | None, out: Path) -> int:
+    import zipfile
+
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(snap, "eln.db")
+        n = 1
+        if dst_attach is not None:
+            for f in dst_attach.rglob("*"):
+                if f.is_file():
+                    zf.write(f, "attachments/" + f.relative_to(dst_attach).as_posix())
+                    n += 1
+    return n
+
+
+@router.get("/backup")
+def export_backup():
+    """整库备份下载（网页端/直接 API）：eln.db + attachments 打成一个 zip。"""
+    import tempfile
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="eln2-bak-"))
     try:
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.write(snap, "eln.db")
-            if dst_attach.is_dir():
-                for f in dst_attach.rglob("*"):
-                    if f.is_file():
-                        arc = "attachments/" + f.relative_to(dst_attach).as_posix()
-                        zf.write(f, arc)
-    except Exception as exc:                      # noqa: BLE001
-        shutil.rmtree(tmpdir, ignore_errors=True)   # 失败不留临时目录
-        raise HTTPException(500, f"整库备份打包失败：{exc}")
+        snap, dst_attach, _ = _snapshot_backup(tmpdir)
+        out = tmpdir / "ELN2-backup.zip"
+        try:
+            _zip_backup(snap, dst_attach, out)
+        except Exception as exc:                  # noqa: BLE001
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise HTTPException(500, f"整库备份打包失败：{exc}") from exc
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
     name = f"ELN2-backup-{datetime.now():%Y%m%d-%H%M}.zip"
-    return FileResponse(out, media_type="application/zip", filename=name,
-                        background=BackgroundTask(shutil.rmtree, tmpdir, True))
+    return FileResponse(str(out), media_type="application/zip", filename=name,
+                        background=BackgroundTask(shutil.rmtree, str(tmpdir), True))
+
+
+@router.post("/backup-to-disk")
+def export_backup_to_disk():
+    """侧栏「备份」：直接落盘到项目内 Downloads/，不依赖 WebView2 下载弹窗。
+
+    pywebview 6.2.1 默认 ALLOW_DOWNLOADS=False，桌面端 <a href> 下载会被静默
+    取消；这条接口把 zip 直接写到磁盘并返回真实路径，确保「点了就有备份」。
+    目录可用 ELN_BACKUP_DOWNLOAD_DIR 覆盖（测试隔离）。
+    """
+    import secrets
+    import tempfile
+
+    from . import auth
+    from .config import DATA_DIR, auth_on
+
+    base_dest = Path(os.environ.get("ELN_BACKUP_DOWNLOAD_DIR")
+                     or (DATA_DIR.parent / "Downloads"))
+    # 账户模式下按账户分目录并纳入该账户配额，避免低权限账号反复写共享
+    # Downloads 绕过配额/管理员面板（2026-12-30 复审 R2）。
+    me = auth.current() if auth_on() else None
+    dest_dir = base_dest / "users" / me["id"] if me else base_dest
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if me and me.get("quota_mb"):
+        auth.invalidate_usage_cache(me["id"])
+        pre = auth.quota_blocker(me["id"])
+        if pre:
+            raise HTTPException(413, pre)
+    tmpdir = Path(tempfile.mkdtemp(prefix="eln2-bak-"))
+    try:
+        snap, dst_attach, n_attach = _snapshot_backup(tmpdir)
+        name = f"ELN2-backup-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}.zip"
+        out = dest_dir / name
+        try:
+            n_files = _zip_backup(snap, dst_attach, out)
+        except Exception as exc:                  # noqa: BLE001
+            out.unlink(missing_ok=True)
+            raise HTTPException(500, f"整库备份打包失败：{exc}") from exc
+        if me and me.get("quota_mb"):
+            auth.invalidate_usage_cache(me["id"])
+            err = auth.quota_blocker(me["id"])
+            if err:
+                out.unlink(missing_ok=True)
+                auth.invalidate_usage_cache(me["id"])
+                raise HTTPException(413, err)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return {"ok": True, "name": name, "path": str(out.resolve()),
+            "size": out.stat().st_size, "files": n_files, "attachments": n_attach}
 
 
 @router.get("/collection/{cid}")
@@ -171,20 +257,20 @@ def export_collection(cid: int, fmt: str = Query("zip")):
     if fmt != "zip":
         raise HTTPException(400, "集合目前只支持 zip（Markdown 包）")
     with open_store(write=False) as (st, _):
-        coll = st.one("SELECT id, name FROM collections WHERE id=?", (cid,))
+        coll = st.one("SELECT id, name, kind FROM collections WHERE id=?", (cid,))
         if coll is None:
             raise HTTPException(404, "集合不存在")
         pk = src_import("packexport")
         packages = []
-        n_reactions = 0
-        for owner, items in (("sample", st.samples()),   # 药剂是全局库，恒取全库
-                             ("reaction", st.reactions(collection_id=cid))):
-            for it in items:
-                if owner == "reaction":
-                    n_reactions += 1
-                    if n_reactions > _EXPORT_MAX_RECORDS:
-                        raise HTTPException(
-                            413, f"集合内反应超过 {_EXPORT_MAX_RECORDS} 条，请分批导出")
+        ids = pk.collection_ids(st, cid)      # 按库类型取数：药剂库不串其它库，反应库只带关联药剂
+        if len(ids["reaction"]) > _EXPORT_MAX_RECORDS:
+            raise HTTPException(
+                413, f"集合内反应超过 {_EXPORT_MAX_RECORDS} 条，请分批导出")
+        for owner, oids in (("sample", ids["sample"]), ("reaction", ids["reaction"])):
+            for oid in oids:
+                it = st.sample(oid) if owner == "sample" else st.reaction(oid)
+                if it is None:
+                    continue
                 try:
                     pkg = pk.gather(st, owner, it["id"])
                 except ValueError as exc:
@@ -216,8 +302,9 @@ def export_eln(
     collection: str | None = Query(None, description="集合 id，不给=整库"),
     kind: str | None = Query(None, description="sample / reaction，配 oid 导出单条"),
     oid: int | None = Query(None),
+    ids: str | None = Query(None, description="逗号分隔的反应 id；只导出所选反应及关联药剂"),
 ):
-    """.eln 标准包（RO-Crate 1.1，跨 ELN 交换格式）。整库 / 集合 / 单条。
+    """.eln 标准包（RO-Crate 1.1，跨 ELN 交换格式）。整库 / 集合 / 单条 / 所选反应。
 
     复用 22_ELN 的 packexport.export_eln_zip，不改上游。文件扩展名用 .eln.zip，
     内容是标准 zip（ro-crate-metadata.json + records/）。
@@ -227,7 +314,21 @@ def export_eln(
         coll_id: int | None = None
         owner: str | None = None
         record_id: int | None = None
-        if oid is not None:
+        selected_ids: list[int] | None = None
+        if ids is not None and ids.strip() != "":
+            if oid is not None or (collection is not None and collection not in ("all", "")):
+                raise HTTPException(400, "ids 不能与 kind/oid 或 collection 同时使用")
+            try:
+                selected_ids = list(dict.fromkeys(
+                    int(part.strip()) for part in ids.split(",") if part.strip()))
+            except ValueError:
+                raise HTTPException(400, "ids 必须是逗号分隔的数字 id")
+            if not selected_ids:
+                raise HTTPException(400, "ids 里没有有效的反应 id")
+            if len(selected_ids) > _EXPORT_MAX_RECORDS:
+                raise HTTPException(413, f"一次最多选择 {_EXPORT_MAX_RECORDS} 条反应导出")
+            label = f"selected-{len(selected_ids)}"
+        elif oid is not None:
             owner = "sample" if (kind or "").startswith("sample") else "reaction"
             record_id = oid
             label = f"{owner}-{oid}"
@@ -259,7 +360,8 @@ def export_eln(
         with open_store(write=False) as (st2, _):
             n = pk.export_eln_zip(st2, path, coll_id=coll_id,
                                   owner_type=owner, oid=record_id,
-                                  root_name=f"ELN-{label}")
+                                  root_name=f"ELN-{label}",
+                                  reaction_ids=selected_ids)
         if not n:
             raise HTTPException(400, "没有可导出的记录")
     except HTTPException:
@@ -289,6 +391,7 @@ class SaveIn(BaseModel):
     kind: str | None = None               # sample / reaction（单条记录用）
     oid: int | None = None
     collection: str | None = None         # eln 用：集合 id 或 all
+    ids: list[int] | None = Field(default=None, max_length=2000)  # eln 用：所选反应 id
 
 
 def _save_record(owner: str, oid: int, fmt: str, out_dir: Path) -> Path:
@@ -330,11 +433,22 @@ def _save_record(owner: str, oid: int, fmt: str, out_dir: Path) -> Path:
     return path
 
 
-def _save_eln(collection: str | None, out_dir: Path) -> Path:
+def _save_eln(collection: str | None, ids: list[int] | None, out_dir: Path) -> Path:
     with open_store(write=False) as (st, _):
         pk = src_import("packexport")
         coll_id: int | None = None
-        if collection and collection not in ("all", ""):
+        selected_ids: list[int] | None = None
+        if ids is not None:
+            selected_ids = list(dict.fromkeys(int(x) for x in ids))
+            if not selected_ids:
+                raise HTTPException(400, "没有选择反应，无法导出 .eln")
+            if collection and collection not in ("all", ""):
+                raise HTTPException(400, "ids 不能与 collection 同时使用")
+            if len(selected_ids) > _EXPORT_MAX_RECORDS:
+                raise HTTPException(413, f"一次最多选择 {_EXPORT_MAX_RECORDS} 条反应导出")
+            n_reactions = len(selected_ids)
+            label = _safe(f"ELN-selected-{len(selected_ids)}", "ELN-selected")
+        elif collection and collection not in ("all", ""):
             try:
                 coll_id = int(collection)
             except ValueError:
@@ -343,17 +457,18 @@ def _save_eln(collection: str | None, out_dir: Path) -> Path:
                 raise HTTPException(404, "集合不存在")
             n_reactions = st.one("SELECT COUNT(*) FROM reactions WHERE collection_id=?",
                                  (coll_id,))[0]
+            label = _safe(f"ELN-{coll_id}", "ELN-all")
         else:
             n_reactions = st.one("SELECT COUNT(*) FROM reactions")[0]
+            label = _safe("ELN-all", "ELN-all")
         if n_reactions > _EXPORT_MAX_RECORDS:
             raise HTTPException(413, f"反应超过 {_EXPORT_MAX_RECORDS} 条，请分批导出")
-        label = _safe(f"ELN-{coll_id or 'all'}", "ELN-all")
 
     path = _unique_path(out_dir, label, ".eln.zip")
     try:
         with open_store(write=False) as (st2, _):
             n = pk.export_eln_zip(st2, str(path), coll_id=coll_id,
-                                  root_name=label)
+                                  root_name=label, reaction_ids=selected_ids)
         if not n:
             raise HTTPException(400, "没有可导出的记录")
     except HTTPException:
@@ -368,18 +483,53 @@ def _save_eln(collection: str | None, out_dir: Path) -> Path:
     return path
 
 
+def _save_standard(owner: str, oid: int, fmt: str, out_dir: Path) -> Path:
+    """ISA-Tab (.zip) / AnIML 0.90 (.xml) 元数据交换导出。"""
+    std = src_import("isa_export")
+    title = _safe(f"ELN2-{owner}-{oid}", "export")
+    if fmt == "isa":
+        path = _unique_path(out_dir, title, ".isa.zip")
+        try:
+            with open_store(write=False) as (st, _):
+                std.write_isa_zip(st, owner, oid, str(path))
+        except ValueError as exc:
+            path.unlink(missing_ok=True)
+            raise HTTPException(404, str(exc))
+        except Exception as exc:                      # noqa: BLE001
+            path.unlink(missing_ok=True)
+            raise HTTPException(500, f"ISA-Tab 导出失败：{exc}")
+        return path
+    # animl
+    path = _unique_path(out_dir, title, ".animl.xml")
+    try:
+        with open_store(write=False) as (st, _):
+            text = std.animl_xml(st, owner, oid)
+        path.write_text(text, "utf-8")
+    except ValueError as exc:
+        path.unlink(missing_ok=True)
+        raise HTTPException(404, str(exc))
+    except Exception as exc:                      # noqa: BLE001
+        path.unlink(missing_ok=True)
+        raise HTTPException(500, f"AnIML 导出失败：{exc}")
+    return path
+
+
 @router.post("/save")
 def save_export(p: SaveIn) -> dict:
     """生成文件到 exports/ 并返回路径（绕开浏览器下载，桌面壳专用更稳）。"""
     fmt = p.fmt.lower()
     out_dir = exports_dir()
     if fmt == "eln":
-        path = _save_eln(p.collection, out_dir)
+        path = _save_eln(p.collection, p.ids, out_dir)
     else:
         if p.oid is None:
             raise HTTPException(400, "单条导出需要 oid")
         owner = "sample" if (p.kind or "").startswith("sample") else "reaction"
-        path = _save_record(owner, p.oid, fmt, out_dir)
+        if fmt in ("isa", "animl"):
+            path = _save_standard(owner, p.oid, fmt, out_dir)
+        else:
+            path = _save_record(owner, p.oid, fmt, out_dir)
+    enforce_export_quota(path)
     return {"ok": True, "filename": path.name,
             "path": str(path), "size": path.stat().st_size}
 

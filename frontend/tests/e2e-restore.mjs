@@ -12,15 +12,25 @@ const step = async (n, f) => {
 const b = await chromium.launch({ channel: "msedge", headless: true });
 const p = await (await b.newContext({ viewport: { width: 1400, height: 940 } })).newPage();
 const errors = [];
-p.on("console", (m) => { if (m.type() === "error") errors.push(m.text().slice(0, 180)); });
+p.on("console", (m) => {
+  if (m.type() === "error" && !m.text().includes("status of 404")) errors.push(m.text().slice(0, 180));
+});
 p.on("pageerror", (e) => errors.push(e.message.slice(0, 180)));
-p.on("response", (res) => { if (res.status() >= 500) errors.push(`HTTP ${res.status()} ${res.url()}`); });
+p.on("response", (res) => {
+  // 恢复旧备份后，先前自动选中的记录可能已不存在，详情请求 404 属预期
+  if (res.status() >= 500) errors.push(`HTTP ${res.status()} ${res.url()}`);
+  if (res.status() === 404 && !/\/api\/(samples|reactions)\/\d+/.test(res.url())) {
+    errors.push(`HTTP 404 ${res.url()}`);
+  }
+});
 
 try {
   await step("设置 → 备份列表显示每行恢复按钮", async () => {
     await p.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
     await p.locator("button[title='设置']").click();
-    await p.getByRole("button", { name: "备份", exact: true }).click();
+    // 侧栏也有「备份」按钮，须限定在设置对话框内查找 tab
+    const dlg = p.locator(".fixed.inset-0").last();
+    await dlg.getByRole("button", { name: "备份", exact: true }).click();
     await p.locator("[data-testid='backup-now']").waitFor({ timeout: 10000 });
     await p.locator("[data-testid^='backup-restore-backup_']").first().waitFor({ timeout: 10000 });
     const n = await p.locator("[data-testid^='backup-restore-backup_']").count();

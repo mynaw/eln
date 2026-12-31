@@ -60,7 +60,11 @@ try {
   });
 
   await step("定稿后变只读、解锁恢复", async () => {
-    await page.getByRole("button", { name: "定稿" }).click();
+    // 2026-12-30：药剂详情已隐藏定稿/签名/历史，定稿流程改在反应详情验证
+    await page.goto(`${BASE}/#/reaction/1`, { waitUntil: "networkidle" });
+    await page.waitForSelector("text=关键信息", { timeout: 20000 });
+    // 精确匹配按钮可见文本；非精确会误中 18 个 title 含「已定稿」的只读字段按钮
+    await page.getByRole("button", { name: "定稿", exact: true }).first().click();
     await page.waitForSelector("text=已定稿", { timeout: 10000 });
     const editBtn = page.getByRole("button", { name: "编辑" });
     await page.waitForFunction(() => {

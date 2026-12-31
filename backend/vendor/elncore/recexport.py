@@ -20,10 +20,14 @@ import os
 import re
 
 import anomer
+import blocktext
 import chem
+import chemical_standards
 import doc_signature
+import reaction_roles
 import stoich
 import store_schema
+import store_tags
 
 APP_NAME = "ELN 电子实验记录"
 
@@ -60,11 +64,11 @@ def _amt(v, unit) -> str:
 
 
 def _split_rxn(smi: str):
-    """'A.B>>C.D' -> (left, right)；普通结构式 -> (smi, '')。"""
+    """'A.B>>C.D' / 'A.B>试剂>C.D' -> (left, right)；普通结构式 -> (smi, '')。"""
     s = (smi or "").strip()
-    if ">>" in s:
-        l, r = s.split(">>", 1)
-        return l.strip(), r.strip()
+    parts = s.split(">")
+    if len(parts) == 3:
+        return parts[0].strip(), parts[2].strip()
     return s, ""
 
 
@@ -98,9 +102,19 @@ def gather(store, owner_type: str, oid: int, att_paths: bool = False) -> dict | 
                  ("SMILES", row["smiles"]),
                  ("数量", _amt(row["amount"], row["unit"])),
                  ("纯度", _g(row["purity"])), ("状态", row["state"]),
-                 ("存放位置", row["location"]), ("角色", roles),
-                 ("备注", row["note"])]
+                 ("存放位置", row["location"]), ("分类/功能", roles),
+                 ("标签", store_tags.tag_text(row["tags"] if "tags" in row.keys() else "")),
+                 ("GB/T 37885 编码", row["category_code"] if "category_code" in row.keys() else ""),
+                 ("GHS 信号词", row["ghs_signal"] if "ghs_signal" in row.keys() else ""),
+                 ("H 语句", chemical_standards.format_ghs_codes(
+                     row["ghs_codes"] if "ghs_codes" in row.keys() else "")),
+                 ("危化品目录序号", row["hazard_list_no"] if "hazard_list_no" in row.keys() else ""),
+                 ("InChIKey", row["inchikey"] if "inchikey" in row.keys() else ""),
+                 ("ICH Q3C 残留溶剂", row["ich_solvent_class"] if "ich_solvent_class" in row.keys() else ""),
+                 ("ICH Q7 GMP 起点", "是" if ("gmp_starting_material" in row.keys()
+                                           and row["gmp_starting_material"]) else "")]
         c["fields"] = [(k, _s(v)) for k, v in pairs if _s(v)]
+        c["note"] = _s(row["note"])
         mol = chem.mol_from_record(row)
         img = chem.render(mol, IMG_W, IMG_H)
         if img is not None:
@@ -114,9 +128,17 @@ def gather(store, owner_type: str, oid: int, att_paths: bool = False) -> dict | 
             c["image_caption"] = " ｜ ".join(cap_parts)
     else:
         c["title"] = _s(row["title"]) or "未命名反应"
-        pairs = [("编号", row["code"]), ("条件", row["conditions"]),
+        rxno = _s(row["reaction_type_class"] if "reaction_type_class" in row.keys() else "")
+        rxno_name = _s(row["reaction_type"] if "reaction_type" in row.keys() else "")
+        pairs = [("编号", row["code"]),
+                 ("标签", store_tags.tag_text(row["tags"] if "tags" in row.keys() else "")),
+                 ("条件", row["conditions"]),
+                 ("RXNO 反应大类", rxno), ("反应类型", rxno_name),
+                 ("反应装置/气氛", row["setup"] if "setup" in row.keys() else ""),
+                 ("后处理", row["workups"] if "workups" in row.keys() else ""),
+                 ("结果指标", row["outcomes"] if "outcomes" in row.keys() else ""),
                  ("产率", f"{_g(row['yield_pct'])}%" if row["yield_pct"] is not None else ""),
-                 ("记录时间", row["created"]), ("备注", row["note"])]
+                 ("记录时间", row["created"])]
         c["fields"] = [(k, _s(v)) for k, v in pairs if _s(v)]
         c["procedure"] = _s(row["procedure"])
         c["note"] = _s(row["note"])
@@ -135,16 +157,17 @@ def gather(store, owner_type: str, oid: int, att_paths: bool = False) -> dict | 
         # 组成表（带双向计算结果）
         comp = [dict(r) for r in store.components(oid)]
         if comp:
-            head = ["角色", "物质", "当量", "用量", "摩尔量"]
+            head = ["角色", "物质", "摩尔质量", "用量", "摩尔量", "当量"]
             body = []
             for r in comp:
                 amt = _amt(r["amount"], r["unit"])
                 mmol = stoich.row_mmol(r)
                 body.append([r.get("role") or "",
-                             r.get("s_name") or r.get("label") or "（未关联药剂）",
-                             _g(r["equivalents"]) if r["equivalents"] is not None else "",
+                             reaction_roles.comp_name(r),
+                             _g(stoich.effective_mw(r)),
                              amt,
-                             f"{mmol:.2f}" if mmol is not None else "—"])
+                             f"{mmol:.2f}" if mmol is not None else "—",
+                             _g(r["equivalents"]) if r["equivalents"] is not None else ""])
             c["comps"] = {"head": head, "rows": body}
             c["summary"] = stoich.summary_text(comp) or ""
 
@@ -152,19 +175,41 @@ def gather(store, owner_type: str, oid: int, att_paths: bool = False) -> dict | 
     c["blocks"] = _blocks_view(store, owner_type, oid)
 
     # 附件清单（默认不收；开关打开时才打印）
-    # 只放文件名：对外导出不泄露本机绝对路径；附件本体在 Markdown/.eln 包里。
+    # 按用户要求打印附件落盘路径（完整绝对路径，便于按报告直接找到文件）；
+    # 旧版只打印文件名的行为已改回。附件本体仍在 Markdown/.eln 包里。
     c["att_paths"] = []
     if att_paths:
         try:
             for a in store.attachments(owner_type, oid):
-                nm = _s(a["title"]) or os.path.basename(a["path"] or "")
-                if _s(a["path"]):
-                    c["att_paths"].append([nm, nm])
+                raw = _s(a["path"])
+                nm = _s(a["title"]) or os.path.basename(raw or "")
+                if raw:
+                    try:
+                        resolved = _s(store.resolve_attachment_path(raw)) or raw
+                    except Exception:               # noqa: BLE001
+                        resolved = raw
+                    c["att_paths"].append([nm, resolved])
         except Exception:
             pass
 
     c["exported_at"] = datetime.datetime.now().astimezone().isoformat(timespec="minutes")
     return c
+
+
+def _block_meta(b: dict) -> str:
+    """笔记块附带的时间信息（PDF/DOCX 里跟在块下方的小字，与界面一致）。
+
+    - 步骤块的「用时」时长（用户手填，如 2 h）
+    - 块的创建时间（界面右下角「创建 YYYY-MM-DD HH:MM」）
+    """
+    bits = []
+    dur = _s(b.get("duration")).strip()
+    if dur:
+        bits.append(f"用时：{dur}")
+    ts = store_schema.fmt_ts(_s(b.get("created")))
+    if ts:
+        bits.append(f"创建 {ts}")
+    return " · ".join(bits)
 
 
 def _blocks_view(store, owner_type: str, oid: int) -> list[dict]:
@@ -177,47 +222,31 @@ def _blocks_view(store, owner_type: str, oid: int) -> list[dict]:
         raw = []
     for b in raw:
         try:
-            ct = json.loads(b["content"] or "{}")
-        except (ValueError, TypeError):
-            ct = {}
-        if not isinstance(ct, dict):
-            ct = {}
-        k = b["kind"] or "text"
+            created = _s(b["created"])
+            updated = _s(b["updated"])
+        except (KeyError, IndexError, TypeError):
+            created = updated = ""
+        meta = {"created": created, "updated": updated}
+        try:
+            k = _s(b["kind"]) or "text"
+            raw_content = b["content"]
+        except (KeyError, IndexError, TypeError):
+            k, raw_content = "text", ""
         if k == "step":
             n_step += 1
-            head = f"步骤 {n_step} · {ct.get('title') or '未命名'}"
-            if ct.get("done"):
-                head += "（已完成）"
-            bits = [head]
-            if ct.get("time"):
-                bits.append(f"用时：{ct['time']}")
-            body = (ct.get("body") or "").strip()
-            if body:
-                bits.append(body)
-            out.append({"kind": "step", "head": head, "body": body,
-                        "text": "\n".join(bits)})
-        elif k == "chem":
-            t = " · ".join(x for x in (ct.get("caption"), ct.get("smiles"))
-                           if x).strip()
-            out.append({"kind": "chem", "text": t})
-        elif k == "table":
-            cols = [str(x) for x in (ct.get("cols") or [])]
-            rows = [[str(x) for x in r] for r in (ct.get("rows") or [])]
-            rows = [r + [""] * (len(cols) - len(r)) for r in rows]
-            out.append({"kind": "table", "cols": cols, "rows": rows})
-        elif k == "calc":
-            bits = []
-            if ct.get("expr"):
-                bits.append(ct["expr"])
-            if ct.get("result"):
-                bits.append(f"→ {ct['result']}")
-            if ct.get("note"):
-                bits.append(ct["note"])
-            out.append({"kind": "calc", "text": "\n".join(bits).strip()})
+            v = blocktext.view(k, raw_content, step_no=n_step)
+            out.append({"kind": "step", "head": v["head"], "body": v["body"],
+                        "text": v["text"], "duration": v["duration"], **meta})
+        elif k in ("chem", "table", "calc"):
+            v = blocktext.view(k, raw_content)
+            if k == "table":
+                out.append({"kind": "table", "cols": v["cols"], "rows": v["rows"], **meta})
+            else:
+                out.append({"kind": k, "text": v["text"], **meta})
         else:
-            t = (ct.get("md") or "").strip()
+            t = blocktext.view(k, raw_content)["text"]
             if t:
-                out.append({"kind": "text", "text": t})
+                out.append({"kind": "text", "text": t, **meta})
     return out
 
 
@@ -241,7 +270,8 @@ def _ketcher_reaction_image(store, rid: int) -> tuple[bytes | None, str | None] 
         ket = _s(d["ket"]) if "ket" in keys else ""
         if not ket or not re.search(r'"type"\s*:\s*"text"', ket):
             continue
-        svg = _s(d["svg"]) if "svg" in keys else ""
+        raw_svg = _s(d["svg"]) if "svg" in keys else ""
+        svg = raw_svg
         png_url = _s(d["png"]) if "png" in keys else ""
         png = b""
         if png_url.startswith("data:image/png;base64,"):
@@ -250,6 +280,18 @@ def _ketcher_reaction_image(store, rid: int) -> tuple[bytes | None, str | None] 
             except Exception:
                 png = b""
         if svg or png:
+            # Ketcher/Indigo 的内置字体没有中文字形（三氮唑等会变成同一个
+            # .notdef 空框）。用 KET 里的原始文字 + 系统 CJK 字体把该行重画：
+            # SVG 变矢量路径（PDF 主图 + DOCX 矢量），PNG 同步重画（DOCX /
+            # 旧版 Word 的位图回退），两处都不再出现空框。
+            if raw_svg:
+                try:
+                    import ketcher_svg
+                    svg = ketcher_svg.repair_ketcher_svg(raw_svg, ket)
+                    if png:
+                        png = ketcher_svg.repair_ketcher_png(png, ket, raw_svg)
+                except Exception:               # noqa: BLE001 —— 修复失败不影响导出
+                    pass
             return (png or None, svg or None)
     return None
 
@@ -432,8 +474,7 @@ def build_docx(c: dict, path: str) -> str:
                         r = cell.paragraphs[0].add_run(_s(text))
                         r.font.size = Pt(9)
                 doc.add_paragraph()
-                continue
-            if b["kind"] == "step" and b.get("head"):
+            elif b["kind"] == "step" and b.get("head"):
                 p = doc.add_paragraph()
                 r = p.add_run(b["head"])
                 r.font.bold = True
@@ -443,15 +484,24 @@ def build_docx(c: dict, path: str) -> str:
                 doc.add_paragraph("结构：" + (b.get("text") or ""))
             else:
                 doc.add_paragraph(b.get("text") or "")
-
-    if c["note"]:
-        doc.add_heading("备注", level=1)
-        doc.add_paragraph(c["note"])
+            # 块下方小字：用时 / 创建时间（对齐界面「创建 YYYY-MM-DD HH:MM」）
+            meta = _block_meta(b)
+            if meta:
+                p = doc.add_paragraph()
+                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                r = p.add_run(meta)
+                r.font.size = Pt(7.5)
+                r.font.color.rgb = RGBColor(0x8A, 0x94, 0xA2)
 
     if c.get("att_paths"):
         doc.add_heading("附件", level=1)
         for nm, p in c["att_paths"]:
             doc.add_paragraph(p if os.path.basename(p) == nm else f"{nm}：{p}")
+
+    # 备注固定在最后（附件清单之后）
+    if c["note"]:
+        doc.add_heading("备注", level=1)
+        doc.add_paragraph(c["note"])
 
     doc.save(path)
     return path
@@ -598,9 +648,9 @@ def build_pdf(c: dict, path: str) -> str:
                        fill_color=(228, 236, 246))
     if c["comps"]:
         head("组成")
-        # 五列合计须 ≤ 178mm（A4 宽 210 − 左右边距 16×2），超了会被裁掉
-        widths = (26, 74, 22, 34, 22)
-        aligns = ("CENTER", "CENTER", "CENTER", "CENTER", "CENTER")
+        # 六列合计 ≤ 178mm（A4 宽 210 − 左右边距 16×2）：角色 / 物质 / 摩尔质量 / 用量 / 摩尔量 / 当量
+        widths = (26, 58, 26, 28, 20, 20)
+        aligns = ("CENTER",) * 6
         pdf.set_font(fam, size=BODY_PT)
         with pdf.table(col_widths=widths, text_align=aligns,
                        headings_style=style_b, line_height=6.0,
@@ -647,8 +697,7 @@ def build_pdf(c: dict, path: str) -> str:
                         for v in vals:
                             row.cell(_s(v))
                 pdf.ln(1.5)
-                continue
-            if b["kind"] == "step" and b.get("head"):
+            elif b["kind"] == "step" and b.get("head"):
                 pdf.set_font(fam, style="B", size=BODY_PT)
                 pdf.multi_cell(0, LINE_H, b["head"],
                                align="LEFT", new_x="LMARGIN", new_y="NEXT")
@@ -661,13 +710,16 @@ def build_pdf(c: dict, path: str) -> str:
                 pdf.set_font(fam, size=BODY_PT)
                 pdf.multi_cell(0, LINE_H, prefix + (b.get("text") or ""),
                                align="LEFT", new_x="LMARGIN", new_y="NEXT")
+            # 块下方小字：用时 / 创建时间（对齐界面「创建 YYYY-MM-DD HH:MM」）
+            meta = _block_meta(b)
+            if meta:
+                pdf.set_font(fam, size=7.5)
+                pdf.set_text_color(138, 148, 162)
+                pdf.multi_cell(0, 4.6, meta, align="RIGHT",
+                               new_x="LMARGIN", new_y="NEXT")
+                pdf.set_text_color(22, 32, 44)
             pdf.ln(1)
         pdf.ln(1)
-
-    if c["note"]:
-        head("备注")
-        pdf.set_font(fam, size=BODY_PT)
-        pdf.multi_cell(0, LINE_H, c["note"], align="LEFT", new_x="LMARGIN", new_y="NEXT")
 
     if c.get("att_paths"):
         head("附件")
@@ -675,6 +727,12 @@ def build_pdf(c: dict, path: str) -> str:
         for nm, p in c["att_paths"]:
             line = p if os.path.basename(p) == nm else f"{nm}：{p}"
             pdf.multi_cell(0, LINE_H, line, align="LEFT", new_x="LMARGIN", new_y="NEXT")
+
+    # 备注固定在最后（附件清单之后）
+    if c["note"]:
+        head("备注")
+        pdf.set_font(fam, size=BODY_PT)
+        pdf.multi_cell(0, LINE_H, c["note"], align="LEFT", new_x="LMARGIN", new_y="NEXT")
 
     pdf.output(path)
     return path
